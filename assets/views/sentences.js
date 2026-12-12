@@ -2,7 +2,7 @@
 // 好句页 —— 收藏的句子：搜索、朗读、新增、粘贴导入、删除
 // ============================================================
 
-import { S, addSentence, removeSentence, importSentences } from '../core/store.js';
+import { S, addSentence, updateSentence, removeSentence, importSentences } from '../core/store.js';
 import { el, icon, toast, openSheet, confirmSheet } from '../ui/dom.js';
 import { parsePasteSentences } from '../core/io.js';
 import { speak, hasVoice } from '../core/tts.js';
@@ -20,14 +20,16 @@ function filtered() {
     || (s.tags || []).some((t) => t.toLowerCase().includes(q)));
 }
 
-function openEditor() {
-  const fEn = el('textarea', { class: 'input', rows: 3, placeholder: 'The early bird catches the worm.' });
-  const fZh = el('input', { class: 'input', placeholder: '早起的鸟儿有虫吃' });
-  const fTags = el('input', { class: 'input', placeholder: '谚语 励志（空格或逗号分隔）' });
-  const fSource = el('input', { class: 'input', placeholder: '来源：哪本书 / 哪篇文章（可空）' });
+function openEditor(sentence = null) {
+  const isNew = !sentence;
+  const s = sentence || { en: '', zh: '', tags: [], source: '' };
+  const fEn = el('textarea', { class: 'input', rows: 3, value: s.en || '', placeholder: 'The early bird catches the worm.' });
+  const fZh = el('input', { class: 'input', value: s.zh || '', placeholder: '早起的鸟儿有虫吃' });
+  const fTags = el('input', { class: 'input', value: (s.tags || []).join(' '), placeholder: '谚语 励志（空格或逗号分隔）' });
+  const fSource = el('input', { class: 'input', value: s.source || '', placeholder: '来源：哪本书 / 哪篇文章（可空）' });
 
   const modal = openSheet({
-    title: '新增好句',
+    title: isNew ? '新增好句' : '编辑好句',
     body: el('div', {},
       el('div', { class: 'field' }, el('label', { text: '英文 *' }), fEn),
       el('div', { class: 'field' }, el('label', { text: '中文' }), fZh),
@@ -39,14 +41,16 @@ function openEditor() {
         class: 'btn primary',
         onclick: async () => {
           try {
-            await addSentence({
+            const payload = {
               en: fEn.value.trim(),
               zh: fZh.value.trim(),
-              tags: fTags.value.split(/[\s,，、;；/]+/).map((s) => s.trim()).filter(Boolean),
+              tags: fTags.value.split(/[\s,，、;；/]+/).map((x) => x.trim()).filter(Boolean),
               source: fSource.value.trim(),
-            });
+            };
+            if (isNew) await addSentence(payload);
+            else await updateSentence(sentence.id, payload);
             modal.close();
-            toast('已收藏');
+            toast(isNew ? '已收藏' : '已保存');
             paintList();
           } catch (err) { toast(err.message || '保存失败'); }
         },
@@ -95,6 +99,10 @@ function itemNode(s) {
         speak(s.en, { rate: 0.95 });
       },
     }, icon('speaker', 16)),
+    el('button', {
+      class: 'icon-btn', type: 'button', 'aria-label': '编辑',
+      onclick: () => openEditor(s),
+    }, icon('edit', 16)),
     el('button', {
       class: 'icon-btn', type: 'button', 'aria-label': '删除',
       onclick: async () => {
@@ -153,7 +161,7 @@ export function render(root) {
   root.appendChild(el('div', { class: 'row between', style: { flexWrap: 'wrap', gap: '8px', margin: '8px 0' } },
     countLabel,
     el('div', { class: 'row', style: { gap: '6px' } },
-      el('button', { class: 'btn sm', type: 'button', onclick: openEditor }, icon('plus', 15), '新增'),
+      el('button', { class: 'btn sm', type: 'button', onclick: () => openEditor() }, icon('plus', 15), '新增'),
       el('button', { class: 'btn sm', type: 'button', onclick: openImport }, icon('upload', 15), '导入'),
     ),
   ));

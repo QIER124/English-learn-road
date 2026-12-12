@@ -9,7 +9,8 @@ import { dayKey } from './core/srs.js';
 import { applyTheme, onSystemThemeChange } from './core/theme.js';
 import { bindRerender, ui, go } from './core/state.js';
 import { el, icon, toast } from './ui/dom.js';
-import { loadBank, loadBankMapping, BANK_GROUPING } from './core/bank.js';
+import { loadBank, loadBankMapping, loadBankTermSet, BANK_GROUPING } from './core/bank.js';
+import { checkBaseUnlocks } from './core/achievements.js';
 import { waitVoices } from './core/tts.js';
 
 import * as study from './views/study.js';
@@ -117,6 +118,8 @@ function maybeNotify() {
 
 async function boot() {
   await init();
+  // 预加载内置词表，用于判断「基础词不可改」
+  loadBankTermSet().catch(() => {});
 
   // 语音列表异步加载：先预热，点发音时才不会"没声音"
   waitVoices().catch(() => {});
@@ -145,6 +148,12 @@ async function boot() {
   bindRerender(renderAll);
   onSystemThemeChange(() => applyTheme(S.settings.theme));
   renderAll();
+
+  // 启动时检查一次成就
+  try {
+    const fresh = checkBaseUnlocks();
+    if (fresh.length) setTimeout(() => toast('🏆 解锁成就：' + fresh.map((a) => a.name).join('、'), 3200), 800);
+  } catch (e) { /* ignore */ }
 
   document.addEventListener('keydown', (e) => {
     if (document.querySelector('.modal-mask')) return;

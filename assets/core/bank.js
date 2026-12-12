@@ -49,3 +49,30 @@ export async function loadBankMapping() {
   }
   return map;
 }
+
+// ------------------------------------------------------------
+// 基础词判定：内置词库里的词不允许改/删；自己加的才是"自建词"
+// ------------------------------------------------------------
+let bankTermSet = null;
+let bankTermLoading = null;
+
+export async function loadBankTermSet() {
+  if (bankTermSet) return bankTermSet;
+  if (bankTermLoading) return bankTermLoading;
+  bankTermLoading = fetchBank()
+    .then((data) => {
+      const set = new Set();
+      for (const unit of data.units || []) {
+        for (const w of unit.words || []) if (w && w.t) set.add(String(w.t).toLowerCase());
+      }
+      bankTermSet = set;
+      return set;
+    })
+    .catch(() => { bankTermSet = new Set(); return bankTermSet; });
+  return bankTermLoading;
+}
+
+export function isBuiltinTerm(term) {
+  if (!bankTermSet) return false;
+  return bankTermSet.has(String(term || '').trim().toLowerCase());
+}

@@ -2,13 +2,13 @@
 // 设置页 —— 学习参数、外观、数据管理
 // ============================================================
 
-import { S, saveSettings, resetProgress, clearEverything, restoreBackup } from '../core/store.js';
+import { S, saveSettings, resetLearningProgress, clearEverything, restoreBackup } from '../core/store.js';
 import { el, icon, toast, confirmSheet, openSheet } from '../ui/dom.js';
 import { rerender } from '../core/state.js';
 import { backupJSON, download, stamp } from '../core/io.js';
 import { loadBank } from '../core/bank.js';
 
-const VERSION = '1.2.0';
+const VERSION = '1.3.0';
 
 function section(title, ...children) {
   return el('div', {},
@@ -151,15 +151,15 @@ export function render(root) {
         toast('载入失败：' + err.message);
       }
     }),
-    actionBtn('重置学习进度', '保留单词，清空所有复习记录和统计', async () => {
+    actionBtn('重启学习', '清空背诵进度、轮回次数、打卡记录（词库/好句/文章/设置保留）', async () => {
       const ok = await confirmSheet({
-        title: '重置学习进度？',
-        message: '所有单词会回到「未学」状态，作答记录和统计会被清空。单词本身不会丢。',
-        okText: '重置', danger: true,
+        title: '重启学习？',
+        message: '将清空：所有单词的背诵进度、答题记录、顺序/倒序的进度位置、轮回次数与记录、打卡记录、累计分数、自定义成就的本轮结果。\n\n会保留：词库里的词（基础词与自建词）、好句、自己导入的文章、全部设置、已解锁的成就徽章。',
+        okText: '重启', danger: true,
       });
       if (!ok) return;
-      await resetProgress();
-      toast('已重置学习进度');
+      await resetLearningProgress();
+      toast('已重启：进度、轮回、打卡已清空，词库保留', 3200);
       rerender();
     }, true),
     actionBtn('清空全部数据', '删除词库和记录，回到刚安装的样子', async () => {

@@ -26,8 +26,12 @@ export const DEFAULT_SETTINGS = {
   lastNotifiedDay: '',
   autoCheckin: true,   // 当天首次答题自动打卡
   checkins: [],        // [{date, at, prevDate, prevNew, prevReview, prevTotal}]
-  rounds: [],          // 结算记录 [{id, date, at, mode, order, total, tally, durationMin}]
-  roundCount: {},      // 轮回次数：{ alpha: 3 }
+  rounds: [],          // 结算记录 [{id, date, at, mode, order, total, tally, durationMin, score, ...}]
+  roundCount: {},      // 完成的轮次：{ alpha: 3 }
+  roundStartedAt: 0,   // 当前轮回开始时间；0 = 没有进行中的轮回
+  totalScore: 0,       // 累计分数
+  achievements: {},    // 已解锁基础成就：{ id: 时间戳 }
+  customAchievements: [], // 自定义成就 [{id,name,metric,target,createdAt,pending,lastResult}]
   unitGrouping: 1,     // 词库单元分组版本（2 = 30 单元版），用于触发迁移
 };
 
@@ -43,6 +47,10 @@ export function normalizeModeSettings(settings) {
   if (!Array.isArray(s.checkins)) s.checkins = [];
   if (!Array.isArray(s.rounds)) s.rounds = [];
   if (!s.roundCount || typeof s.roundCount !== 'object') s.roundCount = {};
+  if (!s.achievements || typeof s.achievements !== 'object') s.achievements = {};
+  if (!Array.isArray(s.customAchievements)) s.customAchievements = [];
+  if (typeof s.totalScore !== 'number') s.totalScore = 0;
+  if (typeof s.roundStartedAt !== 'number') s.roundStartedAt = 0;
   return s;
 }
 
@@ -429,15 +437,27 @@ export function clearCursor(key) {
   scheduleSettingsSave();
 }
 
+export function ensureUnitSelected() {
+  const u = S.settings.unit;
+  if (u && u !== 'all' && S.units.includes(u)) return u;
+  const first = S.units[0] || '';
+  if (first && S.settings.unit !== first) {
+    S.settings.unit = first;
+    scheduleSettingsSave();
+  }
+  return first || 'all';
+}
+
 export function buildStudyQueue(mode = S.settings.mode, now = Date.now(), opts = {}) {
   const s = S.settings;
   const order = opts.order || s.order;
   const round = !!opts.round;      // 轮回：全部单词、从第 1 个开始、不读写游标
   const unit = s.unit;
 
-  // 单元模式：内容和顺序都固定
+  // 单元模式：内容和顺序都固定（不再有"全部单元"）
   if (mode === 'unit') {
-    const pool = unit === 'all' ? S.words : S.words.filter((w) => w.unit === unit);
+    const u = (unit && unit !== 'all' && S.units.includes(unit)) ? unit : (S.units[0] || '');
+    const pool = u ? S.words.filter((w) => w.unit === u) : S.words.slice(0, 0);
     return pool.slice().sort((a, b) => (a.seq || 0) - (b.seq || 0));
   }
   // 错词
@@ -539,8 +559,12 @@ export function lastCheckin() {
 // ------------------------------------------------------------
 // 轮回结算
 // ------------------------------------------------------------
-/** 一轮结束：记一条结算，轮次 +1，并清掉该排序的进度游标 */
-export function settleRound({ mode, order, total, tally, durationMin }) {
+/** 一轮结束：记一条结算（含分数与成就），轮次 +1，结束本轮并清该排序游标 */
+export function settleRound(info) {
+  const {
+    mode, order, total, tally, durationMin,
+    score = 0, baseScore = 0, achBonus = 0, unlocked = [], customResults = [],
+  } = info || {};
   const rec = {
     id: 'r_' + Date.now(),
     date: dayKey(),
@@ -550,14 +574,125 @@ export function settleRound({ mode, order, total, tally, durationMin }) {
     total,
     tally: { ...tally },
     durationMin,
+    score,
+    baseScore,
+    achBonus,
+    unlocked: [...unlocked],
+    customResults: [...customResults],
   };
   const rounds = [rec, ...(S.settings.rounds || [])].slice(0, 100);
   const roundCount = { ...(S.settings.roundCount || {}) };
   roundCount[order] = (roundCount[order] || 0) + 1;
-  S.settings = { ...S.settings, rounds, roundCount };
+  S.settings = {
+    ...S.settings,
+    rounds,
+    roundCount,
+    totalScore: (S.settings.totalScore || 0) + score,
+    roundStartedAt: 0,
+  };
   scheduleSettingsSave();
   clearCursor(cursorKey(mode, order));
   return rec;
+}
+
+/** 开始新一轮：打开本轮窗口，自定义成就里的"下轮生效"在这时激活 */
+export function beginRound() {
+  S.settings = {
+    ...S.settings,
+    roundStartedAt: Date.now(),
+    customAchievements: (S.settings.customAchievements || []).map((c) => ({ ...c, pending: false })),
+  };
+  scheduleSettingsSave();
+  return S.settings.roundStartedAt;
+}
+
+/** 本轮统计（全部从日志推算，重启 App 也不丢） */
+export function roundStats(now = Date.now()) {
+  const start = S.settings.roundStartedAt || 0;
+  const logs = start ? S.logs.filter((l) => l.ts >= start) : [];
+  const tally = { again: 0, hard: 0, good: 0, easy: 0 };
+  const ids = new Set();
+  for (const l of logs) {
+    tally[l.grade] = (tally[l.grade] || 0) + 1;
+    ids.add(l.wordId);
+  }
+  const total = logs.length;
+  const correct = total - tally.again;
+  return {
+    start,
+    total,
+    tally,
+    unique: ids.size,
+    accuracy: total ? Math.round((correct / total) * 100) : 0,
+    minutes: start ? Math.max(1, Math.round((now - start) / 60000)) : 0,
+  };
+}
+
+// ------------------------------------------------------------
+// 自定义成就
+// ------------------------------------------------------------
+export const CUSTOM_METRICS = {
+  answered: { label: '本轮答题数', unit: '题', value: (st) => st.total, target: 50 },
+  accuracy: { label: '本轮记住率', unit: '%', value: (st) => st.accuracy, target: 80 },
+  goodEasy: { label: '本轮「记得+简单」次数', unit: '次', value: (st) => (st.tally.good || 0) + (st.tally.easy || 0), target: 40 },
+  duration: { label: '本轮用时', unit: '分钟', value: (st) => st.minutes, target: 10 },
+};
+
+export function addCustomAchievement({ name, metric, target }) {
+  const m = CUSTOM_METRICS[metric] ? metric : 'answered';
+  const t = Math.max(1, Math.round(Number(target) || CUSTOM_METRICS[m].target));
+  const c = {
+    id: 'c_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
+    name: String(name || '').trim() || CUSTOM_METRICS[m].label + ' ' + t + CUSTOM_METRICS[m].unit,
+    metric: m,
+    target: t,
+    createdAt: Date.now(),
+    pending: true,        // 下一轮生效
+    lastResult: null,
+  };
+  S.settings = { ...S.settings, customAchievements: [...(S.settings.customAchievements || []), c] };
+  scheduleSettingsSave();
+  return c;
+}
+
+export function updateCustomAchievement(id, patch) {
+  const list = (S.settings.customAchievements || []).map((c) => (
+    c.id === id ? { ...c, ...patch, pending: true, lastResult: null } : c
+  ));
+  S.settings = { ...S.settings, customAchievements: list };
+  scheduleSettingsSave();
+  return list.find((c) => c.id === id) || null;
+}
+
+export function removeCustomAchievement(id) {
+  S.settings = { ...S.settings, customAchievements: (S.settings.customAchievements || []).filter((c) => c.id !== id) };
+  scheduleSettingsSave();
+}
+
+export function customProgress() {
+  const st = roundStats();
+  return (S.settings.customAchievements || []).map((c) => {
+    const metric = CUSTOM_METRICS[c.metric] || CUSTOM_METRICS.answered;
+    const value = c.pending ? 0 : metric.value(st);
+    return { ...c, value, targetUnit: metric.unit, metricLabel: metric.label, achieved: c.pending ? false : value >= c.target };
+  });
+}
+
+/** 按本轮数据评估自定义成就（结算时调用），并写回 lastResult */
+export function evaluateCustomAchievements() {
+  const st = roundStats();
+  const results = [];
+  const list = (S.settings.customAchievements || []).map((c) => {
+    if (c.pending) { results.push({ id: c.id, name: c.name, value: 0, target: c.target, achieved: false, skipped: true }); return c; }
+    const metric = CUSTOM_METRICS[c.metric] || CUSTOM_METRICS.answered;
+    const value = metric.value(st);
+    const achieved = value >= c.target;
+    results.push({ id: c.id, name: c.name, value, target: c.target, achieved, unit: metric.unit });
+    return { ...c, lastResult: { roundAt: Date.now(), value, target: c.target, achieved } };
+  });
+  S.settings = { ...S.settings, customAchievements: list };
+  scheduleSettingsSave();
+  return results;
 }
 
 export function roundNumber(order = S.settings.order) {
@@ -587,6 +722,49 @@ export function findDuplicates(items) {
 // ------------------------------------------------------------
 // 重置 / 清空 / 恢复
 // ------------------------------------------------------------
+export async function updateArticle(id, patch) {
+  const a = S.articles.find((x) => x.id === id);
+  if (!a) return null;
+  Object.assign(a, patch, { updatedAt: Date.now() });
+  if (!String(a.text || '').trim()) throw new Error('英文正文不能为空');
+  await db.saveArticle(a);
+  emit();
+  return a;
+}
+
+/**
+ * 重启学习：清空背诵进度 / 轮次 / 打卡 / 自定义成就结果 / 累计分数，
+ * **保留**词库（基础词 + 自建词）、好句、自建文章、全部偏好设置、已解锁徽章。
+ */
+export async function resetLearningProgress() {
+  const now = Date.now();
+  const list = S.words.map((w) => {
+    const next = {
+      ...w,
+      due: 0, interval: 0, ease: 2.5, reps: 0, lapses: 0,
+      correct: 0, wrong: 0, lastAt: 0, status: 'new',
+      lastMissReason: '', missReasons: {}, updatedAt: now,
+    };
+    Object.assign(w, next);
+    return next;
+  });
+  S.logs = [];
+  S.settings = {
+    ...S.settings,
+    cursors: {},
+    checkins: [],
+    rounds: [],
+    roundCount: {},
+    roundStartedAt: 0,
+    totalScore: 0,
+    unitCursor: '',
+    customAchievements: (S.settings.customAchievements || []).map((c) => ({ ...c, pending: true, lastResult: null })),
+  };
+  await Promise.all([db.saveWords(list), db.clearLogs(), db.setMeta('settings', S.settings)]);
+  emit();
+  return { words: list.length };
+}
+
 export async function resetProgress() {
   const now = Date.now();
   const list = S.words.map((w) => {

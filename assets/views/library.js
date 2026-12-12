@@ -9,6 +9,7 @@ import { ui, rerender } from '../core/state.js';
 import {
   parseFile, parsePasteWords, parsePasteSentences, wordsToCSV, backupJSON, download, stamp,
 } from '../core/io.js';
+import { isBuiltinTerm } from '../core/bank.js';
 
 const PAGE = 60;
 
@@ -62,9 +63,25 @@ export function openEditor(word) {
   const fTags = make('标签（用空格或逗号分隔）', 'tags', { placeholder: '考研 高频' });
   const fNote = make('备注 / 助记', 'note', { textarea: true, rows: 2 });
 
+  const builtin = !isNew && isBuiltinTerm(data.term);
+  if (builtin) {
+    // 基础词：只读，不能改也不能删
+    form.querySelectorAll('input, textarea').forEach((n) => { n.disabled = true; });
+    form.insertBefore(el('div', { class: 'card flat', style: { marginBottom: '10px', padding: '8px 10px' } },
+      el('span', { class: 'chip', text: '基础词' }),
+      el('span', { class: 'tiny muted', style: { marginLeft: '6px' }, text: '内置词库的词不能修改或删除' }),
+    ), form.firstChild);
+  }
+
   const saveBtn = el('button', { class: 'btn primary', type: 'button' }, isNew ? '添加' : '保存');
-  const footer = el('div', { class: 'sheet-actions' }, saveBtn);
-  if (!isNew) {
+  const footer = el('div', { class: 'sheet-actions' });
+  let modal = null;
+  if (builtin) {
+    footer.appendChild(el('button', { class: 'btn', type: 'button', onclick: () => modal && modal.close() }, '关闭'));
+  } else {
+    footer.appendChild(saveBtn);
+  }
+  if (!isNew && !builtin) {
     footer.insertBefore(el('button', {
       class: 'btn danger', type: 'button',
       onclick: async () => {
@@ -78,11 +95,13 @@ export function openEditor(word) {
     }, '删除'), saveBtn);
   }
 
-  const modal = openSheet({
-    title: isNew ? '新增单词' : '编辑单词',
+  modal = openSheet({
+    title: isNew ? '新增单词' : builtin ? '查看单词（基础词）' : '编辑单词',
     body: form,
     footer,
   });
+
+  if (builtin) return;
 
   saveBtn.addEventListener('click', async () => {
     const payload = {
@@ -436,6 +455,7 @@ export function render(root) {
           ),
           el('div', { class: 'tail' },
             el('span', { class: `chip ${w.status}`, text: statusText(w) }),
+            isBuiltinTerm(w.term) ? null : el('span', { class: 'chip', text: '自建' }),
           ),
           el('div', { class: 'm', text: w.meaning }),
         ));

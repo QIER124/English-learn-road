@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { parseTable, wordsToCSV, parsePasteWords, parsePasteSentences } from '../assets/core/io.js';
 import { applyGrade, makeWord, DAY, startOfDay } from '../assets/core/srs.js';
-import { S, DEFAULT_SETTINGS, buildStudyQueue, sortAlpha, reviewBuckets, shuffleArr } from '../assets/core/store.js';
+import { S, DEFAULT_SETTINGS, buildStudyQueue, sortAlpha, reviewBuckets, shuffleArr, normalizeModeSettings } from '../assets/core/store.js';
 
 let passed = 0;
 function ok(name, fn) { fn(); passed += 1; console.log('PASS ' + name); }
@@ -233,6 +233,69 @@ ok('结算：轮次 +1 且清掉游标', () => {
   assert.equal(S.settings.roundCount.alpha, 1);
   assert.equal(S.settings.cursors['all:alpha'], undefined);
   assert.equal(S.settings.rounds[0].durationMin, 3);
+});
+
+// ---------- v1.3：单元兜底 / 成就 / 分数 ----------
+import { beginRound, addCustomAchievement, evaluateCustomAchievements } from '../assets/core/store.js';
+import { computeBaseAchievements, computeRoundScore } from '../assets/core/achievements.js';
+
+ok('单元模式：unit=all 时兜底到第一个单元', () => {
+  const words = [
+    makeWord({ term: 'a', meaning: 'm', unit: 'Unit 01' }, 1),
+    makeWord({ term: 'b', meaning: 'm', unit: 'Unit 02' }, 2),
+  ];
+  resetState(words, { mode: 'unit', unit: 'all' });
+  const q = buildStudyQueue('unit');
+  assert.equal(q.length, 1);
+  assert.equal(q[0].unit, 'Unit 01');
+});
+
+ok('基础成就进度（打卡/好句/文章）', () => {
+  resetState(mkWords(['a']), {});
+  S.settings.checkins = [{ date: '2026-12-12' }];
+  S.sentences = [{ id: 's1', en: 'x' }];
+  S.articles = [{ id: 'a1', text: 'y' }];
+  const base = computeBaseAchievements();
+  const by = Object.fromEntries(base.map((a) => [a.id, a]));
+  assert.equal(by.first_checkin.rawValue, 1);
+  assert.equal(by.first_checkin.unlocked, false);
+  assert.equal(by.checkin_7.value, 1);
+  assert.equal(by.sentences_10.rawValue, 1);
+  assert.equal(by.article_1.rawValue, 1);
+});
+
+ok('轮次分数：四档加权 × 正确率加成 + 成就奖励', () => {
+  const st = { total: 10, tally: { again: 1, hard: 2, good: 5, easy: 2 } };
+  const sc = computeRoundScore(st, [{ name: 'x' }], [{ achieved: true }, { achieved: false }]);
+  assert.equal(sc.baseScore, 97);   // (-3 + 10 + 50 + 24) × 1.2
+  assert.equal(sc.achBonus, 130);   // 基础 50 + 自定义 80
+  assert.equal(sc.score, 227);
+});
+
+ok('自定义成就：待生效 -> 本轮判定', () => {
+  const words = mkWords(['a', 'b']);
+  resetState(words, {});
+  const c = addCustomAchievement({ name: '本轮答 2 题', metric: 'answered', target: 2 });
+  assert.equal(c.pending, true);
+  beginRound();
+  const active = (S.settings.customAchievements || []).find((x) => x.id === c.id);
+  assert.equal(active.pending, false);
+  const now = Date.now();
+  S.logs = [
+    { wordId: words[0].id, grade: 'good', ts: now },
+    { wordId: words[1].id, grade: 'again', ts: now + 1 },
+  ];
+  const results = evaluateCustomAchievements();
+  assert.equal(results[0].achieved, true);
+  assert.equal(results[0].value, 2);
+});
+
+ok('旧 mode 值迁移为 内容+排序', () => {
+  const a = normalizeModeSettings({ mode: 'seq' });
+  assert.equal(a.mode, 'all');
+  assert.equal(a.order, 'alpha');
+  const b = normalizeModeSettings({ mode: 'shuffle' });
+  assert.equal(b.order, 'random');
 });
 
 console.log(`\nRESULT passed=${passed}`);

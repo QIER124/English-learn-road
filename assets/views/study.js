@@ -9,10 +9,12 @@ import {
   S, answerNow, saveSettings, counts, todayStats, buildStudyQueue,
   updateCursor, clearCursor, cursorKey, settleRound, roundNumber,
   checkinToday, isCheckedInToday, reviewBuckets, todayGoal,
-  advanceUnitCursor,
+  advanceUnitCursor, beginRound, roundStats, evaluateCustomAchievements,
+  ensureUnitSelected, updateArticle,
 } from '../core/store.js';
+import { checkBaseUnlocks, computeRoundScore } from '../core/achievements.js';
 import { GRADES, intervalLabel } from '../core/srs.js';
-import { el, icon, toast, pct } from '../ui/dom.js';
+import { el, icon, toast, pct, openSheet } from '../ui/dom.js';
 import { rerender, go } from '../core/state.js';
 import { speak, stop, hasVoice } from '../core/tts.js';
 
@@ -99,7 +101,6 @@ function persist(patch) {
 // 切换内容 / 排序：先改内存 + 立即重绘，再后台落盘
 function switchContent(id) {
   if (id === S.settings.mode) { restart(); return; }
-  session.round = false;
   S.settings.mode = id;
   remount();
   persist({ mode: id });
@@ -107,7 +108,6 @@ function switchContent(id) {
 
 function switchOrder(id) {
   if (id === S.settings.order) { restart(); return; }
-  session.round = false;
   S.settings.order = id;
   session.seed += 1;
   remount();
@@ -146,6 +146,13 @@ function grade(g) {
   session.tally[g] += 1;
   session.idx += 1;
   session.revealed = false;
+
+  // 成就：答一题后检查一次基础成就（本轮的新解锁会在结算时加分）
+  try {
+    const fresh = checkBaseUnlocks();
+    if (fresh.length) toast('🏆 解锁成就：' + fresh.map((a) => a.name).join('、'), 3000);
+  } catch (e) { /* ignore */ }
+
   if (session.idx >= session.queue.length) {
     session.done = true;
     if (trackKey) clearCursor(trackKey);
@@ -170,20 +177,38 @@ function tallyTotal() {
   return t.again + t.hard + t.good + t.easy;
 }
 
+/** 本轮结算：分数 = 四档加权 × 正确率加成 + 成就奖励分 */
 function settle() {
+  if (!S.settings.roundStartedAt) {
+    toast('先点「轮回」开始一轮，才能结算分数', 2600);
+    return null;
+  }
+  const st = roundStats();
+  const customResults = evaluateCustomAchievements();
+  const fresh = checkBaseUnlocks();
+  const sc = computeRoundScore(st, fresh, customResults);
   const rec = settleRound({
-    mode: session.round ? 'all' : currentMode(),
+    mode: 'all',
     order: currentOrder(),
-    total: tallyTotal(),
-    tally: session.tally,
-    durationMin: Math.max(1, Math.round((Date.now() - session.started) / 60000)),
+    total: st.total,
+    tally: st.tally,
+    durationMin: st.minutes,
+    score: sc.score,
+    baseScore: sc.baseScore,
+    achBonus: sc.achBonus,
+    unlocked: fresh.map((a) => a.id),
+    customResults,
   });
+  session.round = false;
   session.settled = true;
-  toast(`已结算：第 ${(S.settings.roundCount || {})[rec.order]} 轮 · ${rec.total} 词`, 2600);
+  const bonusText = sc.achBonus ? `（含成就 +${sc.achBonus}）` : '';
+  toast(`第 ${(S.settings.roundCount || {})[rec.order]} 轮结算：${rec.score} 分${bonusText}`, 3200);
   paintBody();
+  return rec;
 }
 
 function startRound() {
+  beginRound();
   session.round = true;
   session.seed += 1;
   remount();
@@ -236,6 +261,40 @@ function renderArticleText(text, unitWords) {
   return el('div', { class: 'article-text' }, frag);
 }
 
+function openArticleEditor(art) {
+  const fTitle = el('input', { class: 'input', value: art.title || '', placeholder: '标题' });
+  const fTitleZh = el('input', { class: 'input', value: art.titleZh || '', placeholder: '中文标题（可空）' });
+  const fEn = el('textarea', { class: 'input', rows: 6, value: art.text || '' });
+  const fZh = el('textarea', { class: 'input', rows: 6, value: art.textZh || '' });
+  const modal = openSheet({
+    title: '编辑文章',
+    body: el('div', {},
+      el('div', { class: 'field' }, el('label', { text: '标题' }), fTitle),
+      el('div', { class: 'field' }, el('label', { text: '中文标题' }), fTitleZh),
+      el('div', { class: 'field' }, el('label', { text: '英文正文 *' }), fEn),
+      el('div', { class: 'field' }, el('label', { text: '中文翻译' }), fZh),
+    ),
+    footer: el('div', { class: 'sheet-actions' },
+      el('button', {
+        class: 'btn primary', type: 'button',
+        onclick: async () => {
+          try {
+            await updateArticle(art.id, {
+              title: fTitle.value.trim(),
+              titleZh: fTitleZh.value.trim(),
+              text: fEn.value.trim(),
+              textZh: fZh.value.trim(),
+            });
+            modal.close();
+            toast('已保存');
+            paintBody();
+          } catch (err) { toast(err.message || '保存失败'); }
+        },
+      }, '保存'),
+    ),
+  });
+}
+
 function articlePanel(unit) {
   const unitWords = new Set(S.words.filter((w) => w.unit === unit).map((w) => w.term.toLowerCase()));
   const box = el('div', { class: 'card flat article-panel' });
@@ -275,16 +334,19 @@ function articlePanel(unit) {
       class: 'btn sm', type: 'button',
       onclick: () => { if (!hasVoice()) { toast('系统里没有英文语音包', 2400); return; } speak(art.text, { rate: 0.95 }); },
     }, '朗读全文'),
-    art.source === 'user' ? el('button', {
-      class: 'btn sm danger', type: 'button',
-      onclick: async () => {
-        const m = await import('../core/store.js');
-        await m.removeArticle(art.id);
-        panel.tab = 0;
-        toast('已删除');
-        paintBody();
-      },
-    }, '删除') : null,
+    ...(art.source === 'user' ? [
+      el('button', { class: 'btn sm', type: 'button', onclick: () => openArticleEditor(art) }, '编辑'),
+      el('button', {
+        class: 'btn sm danger', type: 'button',
+        onclick: async () => {
+          const m = await import('../core/store.js');
+          await m.removeArticle(art.id);
+          panel.tab = 0;
+          toast('已删除');
+          paintBody();
+        },
+      }, '删除'),
+    ] : []),
   ));
   box.appendChild(panel.showZh
     ? el('div', { class: 'article-text zh' }, art.textZh || '（暂无翻译）')
@@ -362,10 +424,10 @@ function paintHeader() {
           class: 'input', style: { flex: '1', padding: '8px 10px' },
           onchange: (e) => { S.settings.unit = e.target.value; session.seed += 1; remount(); persist({ unit: e.target.value }); },
         });
-        sel.appendChild(el('option', { value: 'all', selected: S.settings.unit === 'all' }, `全部单元（${S.units.length}）`));
+        const curUnit = ensureUnitSelected();
         for (const u of S.units) {
           const total = S.words.filter((w) => w.unit === u).length;
-          sel.appendChild(el('option', { value: u, selected: S.settings.unit === u }, `${u} · ${total} 词`));
+          sel.appendChild(el('option', { value: u, selected: curUnit === u }, `${u} · ${total} 词`));
         }
         return sel;
       })(),
@@ -507,30 +569,39 @@ function finishCard(mode) {
   const minutes = Math.max(1, Math.round((Date.now() - session.started) / 60000));
   const good = t.good + t.easy;
   const goal = todayGoal();
-  const actions = el('div', { class: 'sheet-actions' },
-    el('button', { class: 'btn', onclick: restart }, '再来一轮'),
-    el('button', {
+  const inRound = !!S.settings.roundStartedAt;
+  const st = inRound ? roundStats() : null;
+
+  const actions = el('div', { class: 'sheet-actions' });
+  if (inRound) {
+    actions.appendChild(el('button', {
       class: 'btn primary', type: 'button',
-      onclick: () => {
-        if (!session.settled) settle();
-        startRound();
-      },
-    }, '结算 + 轮回重背'),
-  );
-  if (!session.settled) {
-    actions.insertBefore(el('button', { class: 'btn', type: 'button', onclick: () => settle() }, '结算本轮'), actions.firstChild);
+      onclick: () => { if (!session.settled) settle(); startRound(); },
+    }, '结算 + 轮回重背'));
+    actions.appendChild(el('button', {
+      class: 'btn', type: 'button',
+      onclick: () => settle(),
+    }, session.settled ? '已结算' : '结算本轮'));
+  } else {
+    actions.appendChild(el('button', { class: 'btn', type: 'button', onclick: restart }, '再来一轮'));
+    actions.appendChild(el('button', {
+      class: 'btn primary', type: 'button',
+      onclick: () => startRound(),
+    }, '开始轮回'));
   }
+
   return el('div', { class: 'card finish' },
-    el('div', { class: 'big', text: session.round ? '🔄' : '🎉' }),
-    el('h3', { text: session.round ? `第 ${roundNumber(currentOrder())} 轮完成` : '这一轮完成了' }),
+    el('div', { class: 'big', text: inRound ? '🔄' : '🎉' }),
+    el('h3', { text: inRound ? `第 ${roundNumber(currentOrder()) + 1} 轮进行中` : '这一轮完成了' }),
     el('p', { class: 'muted tiny', text: `共 ${total} 词 · 用时约 ${minutes} 分钟 · 记住 ${pct(good, total)}% · ${goal.label}` }),
+    st ? el('p', { class: 'tiny muted', text: `本轮累计：${st.total} 题 · 记住率 ${st.accuracy}% · 用时 ${st.minutes} 分钟` }) : null,
     el('div', { class: 'row', style: { justifyContent: 'center', gap: '16px', margin: '14px 0 4px', flexWrap: 'wrap' } },
       statPill('忘记', t.again, 'var(--danger)'),
       statPill('模糊', t.hard, 'var(--warn)'),
       statPill('记得', t.good, 'var(--accent)'),
       statPill('简单', t.easy, 'var(--ok)'),
     ),
-    session.settled ? el('p', { class: 'tiny muted', text: '本轮已结算（可在统计页看到记录）' }) : null,
+    session.settled ? el('p', { class: 'tiny muted', text: '本轮已结算（分数可在统计页看到）' }) : null,
     actions,
     el('div', { class: 'row', style: { justifyContent: 'center', marginTop: '10px' } },
       el('button', { class: 'btn sm', onclick: () => go('stats') }, '看统计'),
@@ -577,7 +648,9 @@ function emptyCard(mode) {
 // ------------------------------------------------------------
 export function render(root) {
   if (!root) return;
+  session.round = !!S.settings.roundStartedAt;
   const mode = currentMode();
+  if (mode === 'unit') ensureUnitSelected();
   ensureSession(mode);
   if (!hosts || hosts.root !== root || hosts.key !== session.key) buildSkeleton(root);
   hosts.key = session.key;

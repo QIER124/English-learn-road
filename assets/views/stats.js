@@ -3,8 +3,10 @@
 // ============================================================
 
 import { S, todayStats, counts, streak, dailyCounts, forecast, unitProgress,
-  isCheckedInToday, checkinToday, checkinStreak, lastRound } from '../core/store.js';
-import { el, icon, pct, toast } from '../ui/dom.js';
+  isCheckedInToday, checkinToday, checkinStreak, lastRound,
+  CUSTOM_METRICS, customProgress, addCustomAchievement, updateCustomAchievement, removeCustomAchievement } from '../core/store.js';
+import { computeBaseAchievements } from '../core/achievements.js';
+import { el, icon, pct, toast, openSheet, confirmSheet } from '../ui/dom.js';
 import { rerender } from '../core/state.js';
 import { dayKey, DAY } from '../core/srs.js';
 
@@ -13,6 +15,104 @@ function statCard(key, value, unit, accent) {
     el('div', { class: 'k', text: key }),
     el('div', { class: 'v', style: accent ? { color: accent } : null },
       String(value), unit ? el('small', { text: unit }) : null),
+  );
+}
+
+function openCustomEditor(s) {
+  const isNew = !s;
+  const fName = el('input', { class: 'input', value: (s && s.name) || '', placeholder: '例如：本轮答对 100 题' });
+  const fMetric = el('select', { class: 'input' });
+  for (const [k, m] of Object.entries(CUSTOM_METRICS)) {
+    fMetric.appendChild(el('option', { value: k, selected: (s ? s.metric : 'answered') === k }, `${m.label}（单位：${m.unit}）`));
+  }
+  const fTarget = el('input', { class: 'input', type: 'number', min: '1', value: String((s && s.target) || 50) });
+  const modal = openSheet({
+    title: isNew ? '新建自定义成就' : '编辑自定义成就',
+    body: el('div', {},
+      el('p', { class: 'tiny muted', text: '自定义成就在下一轮轮回开始后生效；每轮结算时判定，达成会加分并永久保留徽章。' }),
+      el('div', { class: 'field' }, el('label', { text: '名称' }), fName),
+      el('div', { class: 'field' }, el('label', { text: '判定口径' }), fMetric),
+      el('div', { class: 'field' }, el('label', { text: '目标值' }), fTarget),
+    ),
+    footer: el('div', { class: 'sheet-actions' },
+      el('button', {
+        class: 'btn primary',
+        onclick: () => {
+          const payload = { name: fName.value.trim(), metric: fMetric.value, target: Number(fTarget.value) };
+          if (isNew) addCustomAchievement(payload);
+          else updateCustomAchievement(s.id, payload);
+          modal.close();
+          toast('已保存，下一轮生效', 2600);
+          rerender();
+        },
+      }, '保存'),
+    ),
+  });
+}
+
+function achievementCard() {
+  const base = computeBaseAchievements();
+  const unlockedCount = base.filter((a) => a.unlocked).length;
+  const rounds = S.settings.rounds || [];
+  const best = rounds.reduce((m, r) => Math.max(m, r.score || 0), 0);
+  const customs = customProgress();
+
+  const grid = el('div', { class: 'ach-grid' });
+  for (const a of base) {
+    grid.appendChild(el('div', { class: 'ach' + (a.unlocked ? ' on' : '') },
+      el('div', { class: 'ach-ic', text: a.icon }),
+      el('div', { class: 'ach-body' },
+        el('div', { class: 'ach-name', text: a.name }),
+        el('div', { class: 'tiny muted', text: a.desc }),
+        el('div', { class: 'ach-bar' }, el('i', { style: { width: pct(a.value, a.target) + '%' } })),
+        el('div', { class: 'tiny muted', text: a.unlocked ? '已解锁 ✓' : `${a.value} / ${a.target}` }),
+      ),
+    ));
+  }
+
+  const customBox = el('div');
+  if (customs.length) {
+    for (const c of customs) {
+      const status = c.pending ? '下一轮生效'
+        : c.lastResult ? (c.lastResult.achieved ? '上一轮已达成 ✓' : '上一轮未达成')
+          : '本轮进行中';
+      customBox.appendChild(el('div', { class: 'ach-row' },
+        el('div', { class: 'grow' },
+          el('div', { style: { fontWeight: '600' }, text: c.name }),
+          el('div', { class: 'tiny muted', text: `${c.metricLabel} · 目标 ${c.target}${c.targetUnit} · ${status}` }),
+          el('div', { class: 'ach-bar', style: { marginTop: '6px' } },
+            el('i', { style: { width: pct(Math.min(c.value, c.target), c.target) + '%' } })),
+          el('div', { class: 'tiny muted', text: `本轮 ${c.value} / ${c.target}${c.targetUnit}` }),
+        ),
+        el('div', { class: 'row', style: { gap: '4px' } },
+          el('button', { class: 'icon-btn', type: 'button', 'aria-label': '编辑', onclick: () => openCustomEditor(c) }, icon('edit', 15)),
+          el('button', {
+            class: 'icon-btn', type: 'button', 'aria-label': '删除',
+            onclick: async () => {
+              const ok = await confirmSheet({ title: '删除这个自定义成就？', message: c.name, okText: '删除', danger: true });
+              if (!ok) return;
+              removeCustomAchievement(c.id);
+              rerender();
+            },
+          }, icon('trash', 15)),
+        ),
+      ));
+    }
+  } else {
+    customBox.appendChild(el('p', { class: 'tiny muted', text: '还没有自定义成就。可以自己定一个目标，比如「本轮记住率 85%」。' }));
+  }
+
+  return el('div', { class: 'card' },
+    el('div', { class: 'row between', style: { gap: '8px' } },
+      el('div', {},
+        el('div', { style: { fontWeight: '600' }, text: '🏆 成就' }),
+        el('div', { class: 'tiny muted', text: `总积分 ${S.settings.totalScore || 0} · 最高一轮 ${best} · 基础成就 ${unlockedCount}/${base.length}` }),
+      ),
+      el('button', { class: 'btn sm', type: 'button', onclick: () => openCustomEditor(null) }, icon('plus', 15), '自定义'),
+    ),
+    grid,
+    el('h2', { class: 'section', style: { marginTop: '14px' }, text: '自定义成就' }),
+    customBox,
   );
 }
 
@@ -71,9 +171,12 @@ export function render(root) {
         el('span', { class: 'chip', text: lr.date }),
       ),
       el('div', { class: 'tiny muted', style: { marginTop: '6px' } },
-        `${lr.order === 'alpha' ? '顺序' : lr.order === 'alphaDesc' ? '倒序' : '乱序'} · ${lr.total} 词 · 用时约 ${lr.durationMin} 分钟 · 记住 ${pct((lr.tally.good || 0) + (lr.tally.easy || 0), lr.total)}%`),
+        `${lr.order === 'alpha' ? '顺序' : lr.order === 'alphaDesc' ? '倒序' : '乱序'} · ${lr.total} 词 · 用时约 ${lr.durationMin} 分钟 · 记住 ${pct((lr.tally.good || 0) + (lr.tally.easy || 0), lr.total)}% · ${lr.score || 0} 分`),
     ));
   }
+
+  // ---- 成就 ----
+  root.appendChild(achievementCard());
 
   // ---- 顶部四张卡 ----
   root.appendChild(el('div', { class: 'stat-grid' },
