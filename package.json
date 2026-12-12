@@ -1,0 +1,10 @@
+{
+  "name": "citu-app",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "description": "词途 —— 一个人的英语单词学习 PWA（免构建，纯静态）",
+  "scripts": {
+    "start": "python -m http.server 8765"
+  }
+}
