@@ -10,10 +10,20 @@
 
 | 你的想法 | 实现 |
 | --- | --- |
-| 1. 导入 / 储存 / 输出单词 | 内置词库 4439 词；支持 CSV / JSON 导入导出，导出可回 Excel 改 |
+| 1. 导入 / 储存 / 输出单词 | 内置词库 4441 词；支持 CSV / JSON 导入导出，导出可回 Excel 改 |
 | 2. 随时打开、主要在手机用、电脑端管理 | PWA 装到主屏幕即可；电脑浏览器打开同一地址管理词库 |
 | 3. 多种单词顺序 | 今日任务 / 顺序 / 乱序 / 单元 / 错词 五种模式 |
 | 4. 实时更新、可视化学习状态 | 顶部实时计数 + 统计页（连续天数、掌握率、14 天柱状图、未来 7 天复习预测、单元进度） |
+
+## v1.4 新增（2026-12-12 第五轮）
+
+- **我的页改版**：版本号（v1.4.0）和「检查更新」放到页面最顶部；**「重启学习」从「数据」卡里拎出来，移到学习设置正下方**、红色描边独立区块，不用滚动就能看到。「检查更新」会注销 Service Worker + 清空全部 caches 再重载，拿不到新版时一键救急。
+- **词库页 A→Z + 分页 + 双页签**：词库按词形 A→Z（`localeCompare('en')`，忽略大小写）；每页 50 词，底部「上一页 / 第 x / y 页 / 下一页 + 共 N 词」；顶部两个页签 **基础词 / 自建词**，各自独立分页、独立搜索筛选（搜索/状态/单元在当前页签内生效，条件一变页码回 1）。
+- **自建词不再被"同化"**：词条新增 `source: 'bank' | 'user'`。老数据启动时按「词形 + 释义都一致」判定来源，同名不同义的自建词从此**可改可删**；导入查重放宽为「同名同义才拒绝，同名不同义视为新词」。
+- **统计页排版修复**：最近 14 天柱状图只显示「隔天标签 + 今天」、柱高 72px；掌握情况图例固定 3 列不换行；单元进度列表限高 300px 内部滚动、「未分单元」排最后并置灰；`main` 底部留白加到 `nav-h + safe + 44px`、底栏改为不透明背景，内容不再被底栏遮住。
+- **排版回归机制**：新增 `tools/layout-check.mjs`（内嵌静态服务器 + 无头 Edge，按 390×844 打开 5 个页面，检查横向溢出 / 底栏遮挡 / 控制台报错并逐页截图）。每次发布前跑一次：`node tools/layout-check.mjs`（截图在 `E:\AI\tmp\shots\<时间戳>\`，含首屏 + 整页长图）。
+- **`?view=` 深链**：`?view=study|library|sentences|stats|settings` 可直接打开某一页，标签页切换也会同步地址栏，刷新不跳页。
+- **内置词库重解析 + 全量审计**：4439 → **4441 词**（30 单元，149 + 29×148）；48 个截断词（`ch`/`st`/`abro`/`railro`…）修正为完整词形、4 个漏网的（recommendati/inser/accommodatio/reservior）手工修正；音标缺失 46 → 0，释义混入音标 141 → 1（源文固有）。老手机启动时按 `legacy` 映射**原地改名**，学习进度不丢；详见 `E:\AI\reports\bank-quality-20261212.md`。
 
 ## v1.3 新增（2026-12-12 第四轮）
 
@@ -150,17 +160,31 @@ CSV 表头（中英文都认，只有「单词 / 释义」两列也能导）：
 
 ## 你自己的词表 → 内置词库
 
-词表已经整理好了，在 `data/bank.json`（4439 词，89 个单元）。原始 txt 的解析脚本是：
+词表已经整理好了，在 `data/bank.json`（4441 词，30 个单元）。原始 txt 的解析脚本（Node，无需 Python）：
 
 ```
-python tools/parse_txt.py "D:\01-学习\英语学习资料\新建 文本文档.txt"
+node tools/parse-txt.mjs --dry      # 只看统计（记录数 / 去重后词数 / 失败清单）
+node tools/parse-txt.mjs            # 重新生成 data/bank.json（version 3 + legacy 改名表）
+node tools/check-bank.mjs           # 结构校验：单元数、词数、词性白名单、重复、legacy 合法性
+node tools/audit-bank.mjs --strict  # 质量审计：词形 / 音标 / 释义 / 词性，有硬问题即失败
 ```
 
-以后词表有更新，重跑这条命令，再重新部署即可。脚本会自动：
-- 按「序号」切记录（排版错乱也不会切错）
-- 去掉重复的表头
-- 用词性标记分开「单词+注音」和「释义」
-- 每 50 词一个单元
+解析规则（v1.4 重写，严格模式）：
+
+- 记录按**行首序号**切分（词表换行残缺也不会切错），序号单独一行也能认；
+- 词形必须是纯英文（允许 `' . , ( ) -`），含音标符号/空格即判失败；
+- 词性只认白名单 `n/vt/vi/v/adj/adv/ad/prep/pron/conj/int/art/num/aux/abbr/pl/interj`，且只在"前面看起来是音标（不含中文）"时才算数；
+- 解析失败的记录单独进 `E:\AI\reports\bank-parse-report.json`，**不再静默截断**；
+- 每 30 个单元按源顺序等分（4441 词 → 149 + 29×148）。
+
+LLM 全量校对（可选，需要 `~/.dsh/.credentials.yaml` 里的 DEEPSEEK_API_KEY）：
+
+```
+node tools/audit-bank-llm.mjs --limit 40   # 冒烟 1 批
+node tools/audit-bank-llm.mjs --apply      # 全量 112 批 + 自动应用高置信修正（词形类只报告不自动改）
+```
+
+改了词库之后如果单元切分变了，用 `node tools/repair-articles.mjs` 修文章的 `wordsUsed`/覆盖率，再对覆盖率不足的单元重新生成文章。
 
 ## 目录结构
 
@@ -172,10 +196,10 @@ assets/app.css        样式
 assets/app.js         入口逻辑
 assets/core/          db(存储) srs(算法) store(状态/队列) io(导入导出) bank(词库) tts(朗读) state(界面)
 assets/views/         学习 / 词库 / 好句 / 统计 / 设置 五个页面
-data/bank.json        内置词库（30 个单元，4439 词）
+data/bank.json        内置词库（30 个单元，4441 词）
 data/articles.json    每单元两篇文章（英文 + 中文翻译）
 icons/                App 图标
-tools/                生成词库(regroup_bank) / 生成文章(generate-articles) / 校验(check-*) / 单测(unit_test)
+tools/                解析词库(parse-txt) / 审计(audit-bank, audit-bank-llm) / 生成文章(generate-articles) / 校验(check-*, layout-check) / 迁移冒烟(smoke-upgrade) / 单测(unit_test)
 启动.bat              电脑本地启动
 ```
 

@@ -1,14 +1,14 @@
 // ============================================================
-// 设置页 —— 学习参数、外观、数据管理
+// 设置页 —— 版本 / 学习参数 / 重启学习 / 外观 / 提醒 / 数据
+// v1.4：版本号置顶、「重启学习」从数据卡拎到学习设置正下方、加「检查更新」
 // ============================================================
 
 import { S, saveSettings, resetLearningProgress, clearEverything, restoreBackup } from '../core/store.js';
-import { el, icon, toast, confirmSheet, openSheet } from '../ui/dom.js';
+import { el, icon, toast, confirmSheet } from '../ui/dom.js';
 import { rerender } from '../core/state.js';
 import { backupJSON, download, stamp } from '../core/io.js';
 import { loadBank } from '../core/bank.js';
-
-const VERSION = '1.3.0';
+import { APP_VERSION } from '../core/version.js';
 
 function section(title, ...children) {
   return el('div', {},
@@ -46,8 +46,38 @@ function numberBox(value, { min = 0, max = 999, step = 5, onChange }) {
   return input;
 }
 
+/** 检查更新：注销 SW + 清空所有缓存 → 重新加载（拿不到新版时一键救急） */
+async function hardReload() {
+  toast('正在清掉旧缓存并重新加载…', 1600);
+  try {
+    if ('serviceWorker' in navigator) {
+      const reg = await navigator.serviceWorker.getRegistration();
+      if (reg) await reg.unregister();
+    }
+    if (typeof caches !== 'undefined' && caches.keys) {
+      const keys = await caches.keys();
+      await Promise.all(keys.map((k) => caches.delete(k)));
+    }
+  } catch (e) {
+    console.warn('清理缓存失败', e);
+  }
+  setTimeout(() => location.reload(), 300);
+}
+
 export function render(root) {
   const s = S.settings;
+
+  // ---------- 版本条（页面最顶部，不滚动也能看到） ----------
+  const versionCard = el('div', { class: 'card flat version-card' },
+    el('div', { class: 'row between', style: { gap: '10px', flexWrap: 'wrap' } },
+      el('div', { class: 'grow' },
+        el('div', { style: { fontWeight: '600' }, text: `词途 v${APP_VERSION}` }),
+        el('div', { class: 'tiny muted', text: '拿不到新版就点右边：清掉旧缓存重新打开' }),
+      ),
+      el('button', { class: 'btn sm', type: 'button', onclick: hardReload }, '检查更新'),
+    ),
+  );
+  root.appendChild(versionCard);
 
   // ---------- 学习 ----------
   const goalSeg = el('div', { class: 'seg' });
@@ -71,7 +101,7 @@ export function render(root) {
         })),
     row('每日复习上限', '防止某天积压太多复习，一次刷不完', numberBox(s.dailyReview, {
       min: 10, max: 999, step: 10,
-      onChange: (v) => { saveSettings({ dailyReview: v }); toast(`每天复习上限 ${v}`); },
+      onChange: (v) => { saveSettings({ dailyReview: v }); toast(`每天复习上限 ${v} 个`); },
     })),
     row('自动发音', '卡片出现时朗读单词（需要系统语音）', toggle(s.autoSpeak, (v) => saveSettings({ autoSpeak: v }))),
     row('朗读语速', '发音按钮与自动发音都按这个速度', (() => {
@@ -82,10 +112,32 @@ export function render(root) {
     row('显示音标', '关掉后卡片更安静，只看单词', toggle(s.showPhonetic, (v) => saveSettings({ showPhonetic: v }))),
   ];
 
-  root.appendChild(section('学习',
-    row('每日目标', s.goalMode === 'units' ? '按单元：每天学完指定数量的单元' : '按单词：每天学指定数量的新词', el('span', { class: 'chip', text: s.goalMode === 'units' ? `每天 ${s.unitsPerDay} 单元` : `每天 ${s.dailyNew} 词` })),
-    ...goalRows,
-  ));
+  root.appendChild(section('学习', ...goalRows));
+
+  // ---------- 重启学习（学习设置正下方，醒目危险区，不滚动也能看到） ----------
+  root.appendChild(
+    el('div', { class: 'restart-block' },
+      el('div', { class: 'restart-title' },
+        el('b', { text: '重启学习' }),
+        el('span', { class: 'chip danger', text: '危险' }),
+      ),
+      el('div', { class: 'tiny muted', style: { margin: '4px 0 10px' }, text: '清空背诵进度、答题记录、顺序/倒序进度位置、轮回次数与记录、打卡记录、累计分数、自定义成就本轮结果；保留词库里的词、好句、自建文章、全部设置、已解锁徽章。' }),
+      el('button', {
+        class: 'btn danger block', type: 'button',
+        onclick: async () => {
+          const ok = await confirmSheet({
+            title: '重启学习？',
+            message: '将清空：所有单词的背诵进度、答题记录、进度位置、轮回次数与记录、打卡记录、累计分数、自定义成就本轮结果。\n\n会保留：词库里的词（基础词与自建词）、好句、自己导入的文章、全部设置、已解锁的成就徽章。',
+            okText: '重启', danger: true,
+          });
+          if (!ok) return;
+          await resetLearningProgress();
+          toast('已重启：进度、轮回、打卡已清空，词库保留', 3200);
+          rerender();
+        },
+      }, '重启学习（清空进度 · 轮回 · 打卡）'),
+    ),
+  );
 
   // ---------- 外观 ----------
   const themeSeg = el('div', { class: 'seg' });
@@ -99,6 +151,28 @@ export function render(root) {
     el('div', { class: 'desc', style: { marginBottom: '8px' }, text: '主题' }),
     themeSeg,
   )));
+
+  // ---------- 提醒 ----------
+  const notifyTime = el('input', {
+    class: 'input', type: 'time', value: s.notifyAt || '20:30',
+    style: { width: '110px', padding: '8px 6px' },
+    onchange: (e) => { saveSettings({ notifyAt: e.target.value }); toast('提醒时间已更新'); },
+  });
+  root.appendChild(section('复习提醒',
+    row('每日提醒', '到点且当天还没学时弹一条通知；App 完全关闭时不会响（静态站没有服务器推送）',
+      toggle(s.notifyEnabled, async (v) => {
+        if (v && 'Notification' in window && Notification.permission === 'default') {
+          try { await Notification.requestPermission(); } catch (e) { /* ignore */ }
+        }
+        if (v && 'Notification' in window && Notification.permission === 'denied') {
+          toast('浏览器禁止了通知，可改成页内提醒', 3000);
+        }
+        saveSettings({ notifyEnabled: v });
+      })),
+    row('提醒时间', '当天超过这个时间还没学，就提醒一次', notifyTime),
+    row('自动打卡', '当天第一次答题成功时自动打卡（记录前一天背了多少）',
+      toggle(s.autoCheckin, (v) => saveSettings({ autoCheckin: v }))),
+  ));
 
   // ---------- 数据 ----------
   const fileInput = el('input', { type: 'file', accept: '.json', style: { display: 'none' } });
@@ -142,7 +216,7 @@ export function render(root) {
       toast('已导出备份');
     }),
     actionBtn('从备份恢复', '选择之前导出的 .json 文件', () => fileInput.click()),
-    actionBtn('载入内置词库', '考研核心 4500 · 已存在的词不会重复添加', async () => {
+    actionBtn('载入内置词库', '考研核心 4441 · 已存在的词不会重复添加', async () => {
       try {
         const n = await loadBank('append');
         toast(`已载入 ${n} 个单词`, 2600);
@@ -151,17 +225,6 @@ export function render(root) {
         toast('载入失败：' + err.message);
       }
     }),
-    actionBtn('重启学习', '清空背诵进度、轮回次数、打卡记录（词库/好句/文章/设置保留）', async () => {
-      const ok = await confirmSheet({
-        title: '重启学习？',
-        message: '将清空：所有单词的背诵进度、答题记录、顺序/倒序的进度位置、轮回次数与记录、打卡记录、累计分数、自定义成就的本轮结果。\n\n会保留：词库里的词（基础词与自建词）、好句、自己导入的文章、全部设置、已解锁的成就徽章。',
-        okText: '重启', danger: true,
-      });
-      if (!ok) return;
-      await resetLearningProgress();
-      toast('已重启：进度、轮回、打卡已清空，词库保留', 3200);
-      rerender();
-    }, true),
     actionBtn('清空全部数据', '删除词库和记录，回到刚安装的样子', async () => {
       const ok = await confirmSheet({
         title: '清空全部数据？',
@@ -174,39 +237,18 @@ export function render(root) {
       rerender();
     }, true),
   );
-  // ---------- 提醒 ----------
-  const notifyTime = el('input', {
-    class: 'input', type: 'time', value: s.notifyAt || '20:30',
-    style: { width: '110px', padding: '8px 6px' },
-    onchange: (e) => { saveSettings({ notifyAt: e.target.value }); toast('提醒时间已更新'); },
-  });
-  root.appendChild(section('复习提醒',
-    row('每日提醒', '到点且当天还没学时弹一条通知；App 完全关闭时不会响（静态站没有服务器推送）',
-      toggle(s.notifyEnabled, async (v) => {
-        if (v && 'Notification' in window && Notification.permission === 'default') {
-          try { await Notification.requestPermission(); } catch (e) { /* ignore */ }
-        }
-        if (v && 'Notification' in window && Notification.permission === 'denied') {
-          toast('浏览器禁止了通知，可改成页内提醒', 3000);
-        }
-        saveSettings({ notifyEnabled: v });
-      })),
-    row('提醒时间', '当天超过这个时间还没学，就提醒一次', notifyTime),
-    row('自动打卡', '当天第一次答题成功时自动打卡（记录前一天背了多少）',
-      toggle(s.autoCheckin, (v) => saveSettings({ autoCheckin: v }))),
-  ));
-
-  root.appendChild(el('h2', { class: 'section', text: '数据' }), dataCard, fileInput);
+  root.appendChild(section('数据', dataCard));
+  root.appendChild(fileInput);
 
   // ---------- 关于 ----------
   const about = el('div', { class: 'card' },
     el('div', { class: 'row between' },
-      el('b', { text: '词途' }),
-      el('span', { class: 'chip', text: 'v' + VERSION }),
+      el('b', { text: '词途 · 我的单词本' }),
+      el('span', { class: 'chip', text: 'v' + APP_VERSION }),
     ),
     el('p', { class: 'tiny muted', style: { margin: '8px 0 0' } },
       `本地优先：所有数据只存在这台设备里，不上传任何服务器。共 ${S.words.length} 词，${S.logs.length} 条作答记录。`),
-    el('p', { class: 'tiny muted', style: { margin: '6px 0 0' } , text: '换设备：先在旧设备「导出完整备份」，再在新设备「从备份恢复」。'}),
+    el('p', { class: 'tiny muted', style: { margin: '6px 0 0' } }, '换设备：先在旧设备「导出完整备份」，再在新设备「从备份恢复」。'),
   );
   const storageLine = el('p', { class: 'tiny muted', style: { margin: '6px 0 0' } });
   about.appendChild(storageLine);

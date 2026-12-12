@@ -6,7 +6,7 @@
 //   词库数据  stale-while-revalidate
 // ============================================================
 
-const VERSION = 'citu-v1.3.0';
+const VERSION = 'citu-v1.4.1';
 
 const ASSETS = [
   './',
@@ -19,6 +19,7 @@ const ASSETS = [
   './assets/core/store.js',
   './assets/core/io.js',
   './assets/core/bank.js',
+  './assets/core/version.js',
   './assets/core/state.js',
   './assets/core/theme.js',
   './assets/core/tts.js',

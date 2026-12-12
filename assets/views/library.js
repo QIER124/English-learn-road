@@ -3,15 +3,16 @@
 // 导入分四类：单词（粘贴）/ 文件 / 句子（粘贴）/ 文章（表单）
 // ============================================================
 
-import { S, addWord, updateWord, removeWord, importWords, importSentences, addArticle, findDuplicates } from '../core/store.js';
+import { S, addWord, updateWord, removeWord, importWords, importSentences, addArticle, findDuplicates,
+  wordsSorted, paginate } from '../core/store.js';
 import { el, icon, toast, openSheet, confirmSheet } from '../ui/dom.js';
 import { ui, rerender } from '../core/state.js';
 import {
   parseFile, parsePasteWords, parsePasteSentences, wordsToCSV, backupJSON, download, stamp,
 } from '../core/io.js';
-import { isBuiltinTerm } from '../core/bank.js';
+import { isBuiltinWord } from '../core/bank.js';
 
-const PAGE = 60;
+const PAGE = 50;
 
 const STATUS_FILTERS = [
   { id: 'all', label: '全部' },
@@ -21,9 +22,10 @@ const STATUS_FILTERS = [
   { id: 'wrong', label: '错词' },
 ];
 
-function filtered() {
+/** 在当前页签内按 搜索 / 状态 / 单元 过滤（排序与分组由 store.wordsSorted 负责） */
+function filterRows(rows) {
   const q = ui.libQuery.trim().toLowerCase();
-  return S.words.filter((w) => {
+  return rows.filter((w) => {
     if (ui.libUnit !== 'all' && w.unit !== ui.libUnit) return false;
     if (ui.libStatus === 'new' && w.lastAt) return false;
     if (ui.libStatus === 'learning' && !['learning', 'review'].includes(w.status)) return false;
@@ -63,7 +65,7 @@ export function openEditor(word) {
   const fTags = make('标签（用空格或逗号分隔）', 'tags', { placeholder: '考研 高频' });
   const fNote = make('备注 / 助记', 'note', { textarea: true, rows: 2 });
 
-  const builtin = !isNew && isBuiltinTerm(data.term);
+  const builtin = !isNew && isBuiltinWord(data);
   if (builtin) {
     // 基础词：只读，不能改也不能删
     form.querySelectorAll('input, textarea').forEach((n) => { n.disabled = true; });
@@ -430,22 +432,38 @@ function openExport() {
 // 页面
 // ------------------------------------------------------------
 export function render(root) {
-  let page = 1;
   const listBox = el('div', { class: 'card flat word-list' });
   const countLabel = el('span', { class: 'tiny muted' });
-  const moreBtn = el('button', { class: 'btn sm block', type: 'button', style: { marginTop: '10px' } }, '加载更多');
+  const pagerBox = el('div', { class: 'pager' });
+
+  const tabBtn = { base: null, user: null };
+  const statusBtn = new Map();
 
   const paint = () => {
-    const rows = filtered();
-    const shown = rows.slice(0, page * PAGE);
+    const sorted = wordsSorted();
+    const all = sorted[ui.libTab] || [];
+    const rows = filterRows(all);
+    const pg = paginate(rows, ui.libPage, PAGE);
+    ui.libPage = pg.page; // 钳制后的页码写回界面状态
+
+    // 页签计数 + 选中态
+    for (const id of ['base', 'user']) {
+      const b = tabBtn[id];
+      if (!b) continue;
+      b.textContent = (id === 'base' ? '基础词' : '自建词') + `（${(sorted[id] || []).length}）`;
+      b.setAttribute('aria-pressed', String(ui.libTab === id));
+    }
+    for (const [id, b] of statusBtn) b.setAttribute('aria-pressed', String(ui.libStatus === id));
+
+    // 列表
     listBox.replaceChildren();
     if (!rows.length) {
       listBox.appendChild(el('div', { class: 'empty' },
         el('span', { class: 'big', text: '🔍' }),
-        el('div', { text: S.words.length ? '没有符合条件的单词' : '词库还是空的' }),
+        el('div', { text: all.length ? '没有符合条件的单词' : (ui.libTab === 'base' ? '基础词还是空的' : '还没有自建词') }),
       ));
     } else {
-      for (const w of shown) {
+      for (const w of pg.items) {
         listBox.appendChild(el('button', {
           class: 'word-item', type: 'button', onclick: () => openEditor(w),
         },
@@ -455,16 +473,34 @@ export function render(root) {
           ),
           el('div', { class: 'tail' },
             el('span', { class: `chip ${w.status}`, text: statusText(w) }),
-            isBuiltinTerm(w.term) ? null : el('span', { class: 'chip', text: '自建' }),
+            isBuiltinWord(w) ? null : el('span', { class: 'chip', text: '自建' }),
           ),
           el('div', { class: 'm', text: w.meaning }),
         ));
       }
     }
+
     countLabel.textContent = `共 ${rows.length} 词`;
-    const left = rows.length - shown.length;
-    moreBtn.classList.toggle('hidden', left <= 0);
-    moreBtn.textContent = `加载更多（还有 ${left} 词）`;
+
+    // 翻页条
+    pagerBox.replaceChildren();
+    if (pg.pages > 1 || rows.length) {
+      const mkBtn = (label, page, disabled) => {
+        const b = el('button', { class: 'btn sm', type: 'button', disabled }, label);
+        if (!disabled) {
+          b.addEventListener('click', () => { ui.libPage = page; paint(); });
+        }
+        return b;
+      };
+      pagerBox.append(
+        mkBtn('上一页', pg.page - 1, pg.page <= 1),
+        el('span', { class: 'tiny muted mono', text: `第 ${pg.page} / ${pg.pages} 页` }),
+        mkBtn('下一页', pg.page + 1, pg.page >= pg.pages),
+      );
+      if (rows.length) {
+        pagerBox.appendChild(el('span', { class: 'tiny muted', text: `${pg.from + 1}–${pg.to} / ${pg.total}` }));
+      }
+    }
   };
 
   const statusText = (w) => {
@@ -476,35 +512,49 @@ export function render(root) {
 
   const search = el('input', {
     class: 'input', type: 'search', placeholder: '搜索单词或释义…', value: ui.libQuery,
-    oninput: (e) => { ui.libQuery = e.target.value; page = 1; paint(); },
+    oninput: (e) => { ui.libQuery = e.target.value; ui.libPage = 1; paint(); },
   });
   root.appendChild(el('div', { class: 'toolbar' },
     el('div', { class: 'search-wrap' }, icon('search', 16), search),
   ));
 
+  // 顶部两个页签：基础词 / 自建词（各自独立分页）
+  const libSeg = el('div', { class: 'seg seg-tabs' });
+  for (const id of ['base', 'user']) {
+    const b = el('button', {
+      type: 'button', 'aria-pressed': String(ui.libTab === id),
+      onclick: () => { ui.libTab = id; ui.libPage = 1; paint(); },
+    }, id === 'base' ? '基础词' : '自建词');
+    tabBtn[id] = b;
+    libSeg.appendChild(b);
+  }
+  root.appendChild(libSeg);
+
+  // 状态筛选：切到 current 页签内生效
   const seg = el('div', { class: 'seg' });
   for (const f of STATUS_FILTERS) {
-    seg.appendChild(el('button', {
+    const b = el('button', {
       type: 'button', 'aria-pressed': String(ui.libStatus === f.id),
-      onclick: () => { ui.libStatus = f.id; rerender(); },
-    }, f.label));
+      onclick: () => { ui.libStatus = f.id; ui.libPage = 1; paint(); },
+    }, f.label);
+    statusBtn.set(f.id, b);
+    seg.appendChild(b);
   }
   root.appendChild(seg);
 
+  const unitSel = (() => {
+    if (!S.units.length) return null;
+    const sel = el('select', {
+      class: 'input', style: { width: 'auto', padding: '6px 8px', fontSize: '12.5px' },
+      onchange: (e) => { ui.libUnit = e.target.value; ui.libPage = 1; paint(); },
+    });
+    sel.appendChild(el('option', { value: 'all', selected: ui.libUnit === 'all' }, '全部单元'));
+    for (const u of S.units) sel.appendChild(el('option', { value: u, selected: ui.libUnit === u }, u));
+    return sel;
+  })();
+
   const actions = el('div', { class: 'row between', style: { flexWrap: 'wrap', gap: '8px' } },
-    el('div', { class: 'row', style: { gap: '8px' } },
-      countLabel,
-      (() => {
-        if (!S.units.length) return null;
-        const sel = el('select', {
-          class: 'input', style: { width: 'auto', padding: '6px 8px', fontSize: '12.5px' },
-          onchange: (e) => { ui.libUnit = e.target.value; rerender(); },
-        });
-        sel.appendChild(el('option', { value: 'all', selected: ui.libUnit === 'all' }, '全部单元'));
-        for (const u of S.units) sel.appendChild(el('option', { value: u, selected: ui.libUnit === u }, u));
-        return sel;
-      })(),
-    ),
+    el('div', { class: 'row', style: { gap: '8px' } }, countLabel, unitSel),
     el('div', { class: 'row', style: { gap: '6px' } },
       el('button', { class: 'btn sm', type: 'button', onclick: () => openEditor(null) }, icon('plus', 15), '新增'),
       el('button', { class: 'btn sm', type: 'button', onclick: openImport }, icon('upload', 15), '导入'),
@@ -515,12 +565,11 @@ export function render(root) {
 
   paint();
   root.appendChild(listBox);
-  moreBtn.addEventListener('click', () => { page += 1; paint(); });
-  root.appendChild(moreBtn);
+  root.appendChild(pagerBox);
 
   if (!S.words.length) {
     root.appendChild(el('div', { class: 'card', style: { textAlign: 'center' } },
-      el('div', { class: 'tiny muted', style: { marginBottom: '10px' }, text: '也可以先载入 App 自带的内置词库（考研核心 4500）' }),
+      el('div', { class: 'tiny muted', style: { marginBottom: '10px' }, text: '也可以先载入 App 自带的内置词库（考研核心 4441）' }),
       el('button', {
         class: 'btn primary sm', type: 'button',
         onclick: async () => {
@@ -533,3 +582,4 @@ export function render(root) {
     ));
   }
 }
+

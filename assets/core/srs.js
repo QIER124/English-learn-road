@@ -35,6 +35,9 @@ export function makeWord(input, seq = 0, now = Date.now()) {
     example: String(input.example || '').trim(),
     exampleZh: String(input.exampleZh || '').trim(),
     unit: String(input.unit || '').trim(),
+    // '' = 未知来源（老数据/恢复的备份），启动时由 migrateWordSources 判定；
+    // 手动新增、粘贴、文件导入由 store 显式写 'user'，内置词库写 'bank'
+    source: String(input.source || ''),
     tags: Array.isArray(input.tags) ? input.tags.filter(Boolean) : [],
     note: String(input.note || '').trim(),
     seq,

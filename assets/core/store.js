@@ -33,6 +33,7 @@ export const DEFAULT_SETTINGS = {
   achievements: {},    // 已解锁基础成就：{ id: 时间戳 }
   customAchievements: [], // 自定义成就 [{id,name,metric,target,createdAt,pending,lastResult}]
   unitGrouping: 1,     // 词库单元分组版本（2 = 30 单元版），用于触发迁移
+  bankVersion: 0,      // 内置词库版本（3 = v1.4 严格重解析版），用于触发词库升级
 };
 
 /** 旧版本 mode 值（seq/desc/shuffle）迁移成「内容 + 排序」两维 */
@@ -126,8 +127,14 @@ export function nextSeq() {
 
 const FIELDS = ['term', 'phonetic', 'pos', 'meaning', 'example', 'exampleZh', 'unit', 'tags', 'note'];
 
+/** 词+义 归一化键：同名同义才算重复（同名不同义是两条词） */
+export function wordKey(term, meaning) {
+  return String(term || '').trim().toLowerCase() + '\u0001' +
+    String(meaning || '').replace(/\s+/g, ' ').trim().toLowerCase();
+}
+
 export async function addWord(input) {
-  const w = makeWord(input, nextSeq());
+  const w = makeWord({ ...input, source: input.source || 'user' }, nextSeq());
   if (!w.term || !w.meaning) throw new Error('单词和释义不能为空');
   S.words.push(w);
   S.byId.set(w.id, w);
@@ -212,15 +219,15 @@ export async function importWords(items, mode = 'merge') {
     await db.clearWords();
   }
 
-  const byTerm = new Map(S.words.map((w) => [w.term.toLowerCase(), w]));
+  const byKey = new Map(S.words.map((w) => [wordKey(w.term, w.meaning), w]));
   const fresh = [];
 
   for (const it of items) {
     const term = String(it.term || '').trim();
     const meaning = String(it.meaning || '').trim();
     if (!term || !meaning) { result.skipped += 1; continue; }
-    const key = term.toLowerCase();
-    const exist = byTerm.get(key);
+    const key = wordKey(term, meaning);
+    const exist = byKey.get(key);
 
     if (exist) {
       if (mode === 'append') { result.skipped += 1; continue; }
@@ -234,10 +241,10 @@ export async function importWords(items, mode = 'merge') {
       fresh.push(exist);
       result.updated += 1;
     } else {
-      const w = makeWord({ ...it, term, meaning }, seq++, now);
+      const w = makeWord({ ...it, term, meaning, source: it.source || 'user' }, seq++, now);
       S.words.push(w);
       S.byId.set(w.id, w);
-      byTerm.set(key, w);
+      byKey.set(key, w);
       fresh.push(w);
       result.added += 1;
     }
@@ -435,6 +442,150 @@ export function clearCursor(key) {
   delete cursors[key];
   S.settings = { ...S.settings, cursors };
   scheduleSettingsSave();
+}
+
+/** 纯逻辑：给没有 source 的词标记来源（bank = 内置词库且词+义一致，user = 其余） */
+export function markWordSources(words, isBankWord) {
+  const updates = [];
+  for (const w of words) {
+    if (w.source === 'bank' || w.source === 'user') continue;
+    w.source = isBankWord(w.term, w.meaning) ? 'bank' : 'user';
+    updates.push(w);
+  }
+  return updates;
+}
+
+/** 旧数据迁移：给没有 source 的词标记来源（词形+释义都必须与内置词库一致） */
+export async function migrateWordSources(isBankWord) {
+  const updates = markWordSources(S.words, isBankWord);
+  if (updates.length) await db.saveWords(updates);
+  return updates.length;
+}
+
+// ------------------------------------------------------------
+// 内置词库升级（v1.3 4439 词 → v1.4 4441 词，48 个截断词改名）
+//   顺序很重要：先改名 → 再判词源 → 最后刷新/删除
+// ------------------------------------------------------------
+const normKey = (t) => String(t || '').trim().replace(/[.,]+$/, '').toLowerCase();
+
+/**
+ * 第一步（纯逻辑）：按 legacy 映射把截断词原地改名，保留 seq 与学习进度。
+ * 用旧词库指纹（旧释义）兜底，用户改过的词绝不动。
+ * @returns {{renamed: Array, removed: Array}|{error: string}}
+ */
+export function planBankRename(words, bankMap, legacy) {
+  const legacyByKey = new Map();
+  for (const it of legacy || []) {
+    if (it && it.from && it.to) legacyByKey.set(String(it.from).trim().toLowerCase(), it);
+  }
+  const byTerm = new Map();
+  for (const w of words) byTerm.set(String(w.term || '').trim().toLowerCase(), w);
+
+  const renamed = [];
+  const removed = [];
+  for (const w of words) {
+    const leg = legacyByKey.get(String(w.term || '').trim().toLowerCase());
+    if (!leg) continue;
+    if (w.source === 'user') continue;
+    if (String(w.meaning || '').trim() !== String(leg.m || '').trim()) continue; // 指纹不符 → 不是同一个词
+    const rec = bankMap.get(normKey(leg.to));
+    if (!rec) continue;
+    const target = byTerm.get(String(leg.to).trim().toLowerCase());
+    if (target && target !== w) { removed.push(w); continue; } // 目标词形已存在，旧词是垃圾
+    renamed.push({
+      word: w,
+      to: leg.to,
+      patch: {
+        term: leg.to,
+        phonetic: rec.phonetic || '',
+        pos: rec.pos || '',
+        meaning: rec.meaning || '',
+        unit: rec.unit || w.unit,
+      },
+    });
+  }
+  return { renamed, removed };
+}
+
+/** 第二步（纯逻辑）：source === 'bank' 的词按新词库刷新字段；新词库里没有的删掉 */
+export function planBankRefresh(words, bankMap) {
+  const refreshed = [];
+  const removed = [];
+  for (const w of words) {
+    if (w.source !== 'bank') continue;
+    const rec = bankMap.get(normKey(w.term));
+    if (!rec) { removed.push(w); continue; }
+    const patch = {
+      phonetic: rec.phonetic || '',
+      pos: rec.pos || '',
+      meaning: rec.meaning || '',
+      unit: rec.unit || w.unit,
+    };
+    const changed = ['phonetic', 'pos', 'meaning', 'unit']
+      .some((f) => String(w[f] || '') !== String(patch[f] || ''));
+    if (changed) refreshed.push({ word: w, patch });
+  }
+  return { refreshed, removed };
+}
+
+/** 应用改名（第一步） */
+export async function migrateBankRename(bankMap, legacy) {
+  const plan = planBankRename(S.words, bankMap, legacy);
+  const now = Date.now();
+  const saves = [];
+  for (const r of plan.renamed) { Object.assign(r.word, r.patch, { updatedAt: now }); saves.push(r.word); }
+  for (const w of plan.removed) { S.byId.delete(w.id); }
+  if (plan.removed.length) {
+    const drop = new Set(plan.removed.map((w) => w.id));
+    S.words = S.words.filter((w) => !drop.has(w.id));
+    for (const id of drop) await db.removeWord(id);
+  }
+  if (saves.length) await db.saveWords(saves);
+  rebuildIndex();
+  emit();
+  return { renamed: plan.renamed.length, removed: plan.removed.length };
+}
+
+/** 应用刷新（第二步，必须放在 migrateWordSources 之后） */
+export async function migrateBankRefresh(bankMap) {
+  const plan = planBankRefresh(S.words, bankMap);
+  const now = Date.now();
+  const saves = [];
+  for (const r of plan.refreshed) { Object.assign(r.word, r.patch, { updatedAt: now }); saves.push(r.word); }
+  if (plan.removed.length) {
+    const drop = new Set(plan.removed.map((w) => w.id));
+    for (const id of drop) { S.byId.delete(id); await db.removeWord(id); }
+    S.words = S.words.filter((w) => !drop.has(w.id));
+  }
+  if (saves.length) await db.saveWords(saves);
+  rebuildIndex();
+  emit();
+  return { refreshed: plan.refreshed.length, removed: plan.removed.length };
+}
+
+// ------------------------------------------------------------
+// 词库页：A→Z 分组 + 分页
+// ------------------------------------------------------------
+/** 基础词 / 自建词 两组，各自按词形 A→Z（大小写不敏感，同词按 seq 稳定） */
+export function wordsSorted() {
+  const base = [];
+  const user = [];
+  for (const w of S.words) {
+    if (w.source === 'bank') base.push(w);
+    else if (w.source === 'user') user.push(w);
+    else user.push(w); // 未知来源兜底进自建（启动迁移会补上真实来源）
+  }
+  return { base: sortAlpha(base, 'alpha'), user: sortAlpha(user, 'alpha') };
+}
+
+/** 纯前端分页：page 会被钳制到 [1, pages] */
+export function paginate(list, page = 1, size = 50) {
+  const total = Array.isArray(list) ? list.length : 0;
+  const pages = Math.max(1, Math.ceil(total / size));
+  const p = Math.min(Math.max(1, Math.floor(page) || 1), pages);
+  const from = total ? (p - 1) * size : 0;
+  const to = Math.min(total, from + size);
+  return { items: total ? list.slice(from, to) : [], page: p, pages, total, from, to, size };
 }
 
 export function ensureUnitSelected() {
@@ -705,14 +856,14 @@ export function lastRound() {
 }
 
 // ------------------------------------------------------------
-// 导入查重：已存在的单词一律拒绝导入
+// 导入查重：同名 + 同义 才算重复；同名不同义视为新词（v1.4 放宽）
 // ------------------------------------------------------------
 export function findDuplicates(items) {
-  const have = new Set(S.words.map((w) => String(w.term || '').toLowerCase()));
+  const have = new Set(S.words.map((w) => wordKey(w.term, w.meaning)));
   const duplicates = [];
   const fresh = [];
   for (const it of items) {
-    const k = String(it.term || '').trim().toLowerCase();
+    const k = wordKey(it.term, it.meaning);
     if (!k) continue;
     if (have.has(k)) duplicates.push(it); else fresh.push(it);
   }
@@ -912,7 +1063,12 @@ export function unitProgress() {
     if (w.reps > 0 || w.lapses > 0) row.learned += 1;
     if (w.status === 'mastered') row.mastered += 1;
   }
-  return [...map.values()].sort((a, b) => a.unit.localeCompare(b.unit, 'zh-CN', { numeric: true }));
+  return [...map.values()].sort((a, b) => {
+    // “未分单元”永远排最后
+    if (a.unit === '未分单元') return 1;
+    if (b.unit === '未分单元') return -1;
+    return a.unit.localeCompare(b.unit, 'zh-CN', { numeric: true });
+  });
 }
 
 /** 今日待办：到期复习数 + 还能学的新词数 */

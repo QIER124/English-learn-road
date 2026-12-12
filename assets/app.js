@@ -4,12 +4,16 @@
 
 import {
   S, init, todayStats, counts, streak, saveSettings, migrateUnitGrouping, reviewBuckets, flushSettings,
+  migrateWordSources, migrateBankRename, migrateBankRefresh,
 } from './core/store.js';
 import { dayKey } from './core/srs.js';
 import { applyTheme, onSystemThemeChange } from './core/theme.js';
-import { bindRerender, ui, go } from './core/state.js';
+import { bindRerender, ui, go, readViewFromUrl, syncUrl } from './core/state.js';
 import { el, icon, toast } from './ui/dom.js';
-import { loadBank, loadBankMapping, loadBankTermSet, BANK_GROUPING } from './core/bank.js';
+import {
+  loadBankData, loadBank, loadBankMapping, BANK_GROUPING, BANK_VERSION, termKey, makeBankWordTest,
+} from './core/bank.js';
+import { APP_VERSION } from './core/version.js';
 import { checkBaseUnlocks } from './core/achievements.js';
 import { waitVoices } from './core/tts.js';
 
@@ -28,6 +32,8 @@ const TABS = [
   { id: 'stats', label: '统计', icon: 'chart' },
   { id: 'settings', label: '我的', icon: 'gear' },
 ];
+
+const TITLES = { study: '学习', library: '词库', sentences: '好句', stats: '统计', settings: '我的' };
 
 function topbar() {
   const ts = todayStats();
@@ -78,6 +84,9 @@ function renderAll() {
   app.appendChild(main);
   app.appendChild(tabbar());
 
+  // 页面标题带上版本，方便 layout-check 与收藏夹识别
+  document.title = `词途 · ${TITLES[ui.view] || '学习'} · v${APP_VERSION}`;
+
   const view = VIEWS[ui.view] || study;
   try {
     view.render(main);
@@ -116,38 +125,119 @@ function maybeNotify() {
   } catch (e) { /* 有些环境不支持构造通知 */ }
 }
 
+/** 把 bank.json 摊平成 termKey -> 词条 的映射 */
+function bankMapFrom(data) {
+  const map = new Map();
+  for (const unit of data.units || []) {
+    for (const w of unit.words || []) {
+      if (!w || !w.t) continue;
+      map.set(termKey(w.t), {
+        unit: unit.name,
+        phonetic: w.p || '',
+        pos: w.pos || '',
+        meaning: w.m || '',
+      });
+    }
+  }
+  return map;
+}
+
+/**
+ * 旧数据升级（一次性）：
+ *   1) 48 个截断词原地改名（按旧词库指纹，保留学习进度）
+ *   2) 给没有 source 的老词判定来源（词形+释义都一致才算基础词）
+ *   3) source=bank 的词按新词库刷新音标/词性/释义/单元
+ */
+async function migrateBankData(bankData) {
+  const bankMap = bankMapFrom(bankData);
+  const legacy = Array.isArray(bankData.legacy) ? bankData.legacy : [];
+  let renamed = 0;
+  let refreshed = 0;
+  let removed = 0;
+
+  try {
+    const r = await migrateBankRename(bankMap, legacy);
+    renamed = r.renamed;
+    removed += r.removed;
+  } catch (e) { console.warn('词库改名迁移失败', e); }
+
+  try {
+    await migrateWordSources(makeBankWordTest(bankMap));
+  } catch (e) { console.warn('词源迁移失败', e); }
+
+  try {
+    const r = await migrateBankRefresh(bankMap);
+    refreshed = r.refreshed;
+    removed += r.removed;
+  } catch (e) { console.warn('词库刷新失败', e); }
+
+  return { renamed, refreshed, removed };
+}
+
 async function boot() {
   await init();
-  // 预加载内置词表，用于判断「基础词不可改」
-  loadBankTermSet().catch(() => {});
+  // ?view= 深链：刷新/收藏都能直接落到某一页
+  ui.view = readViewFromUrl();
+  syncUrl(ui.view);
 
   // 语音列表异步加载：先预热，点发音时才不会"没声音"
   waitVoices().catch(() => {});
 
-  // 第一次打开：自动载入内置词库（可随时在设置里清空）
+  let bankData = null;
+  try {
+    bankData = await loadBankData();
+  } catch (e) {
+    console.warn('内置词库读取失败', e);
+  }
+
   if (!S.words.length) {
-    try {
-      const n = await loadBank('replace');
-      await saveSettings({ unitGrouping: BANK_GROUPING });
-      if (n) setTimeout(() => toast(`已载入内置词库 ${n} 词`, 2800), 400);
-      localStorage.setItem('citu.seeded', String(Date.now()));
-    } catch (e) {
-      console.warn('内置词库载入失败', e);
+    // 第一次打开：载入内置词库
+    if (bankData) {
+      try {
+        const n = await loadBank('replace');
+        await saveSettings({ unitGrouping: BANK_GROUPING, bankVersion: BANK_VERSION });
+        if (n) setTimeout(() => toast(`已载入内置词库 ${n} 词`, 2800), 400);
+        localStorage.setItem('citu.seeded', String(Date.now()));
+      } catch (e) {
+        console.warn('内置词库载入失败', e);
+      }
     }
-  } else if (S.settings.unitGrouping !== BANK_GROUPING) {
+  } else if (bankData) {
+    // 老数据：先升级词库（改名/刷来源/刷新字段），再补新词
+    if (Number(S.settings.bankVersion || 0) < BANK_VERSION) {
+      try {
+        const stat = await migrateBankData(bankData);
+        const added = await loadBank('append');
+        await saveSettings({ bankVersion: BANK_VERSION });
+        const parts = [];
+        if (stat.renamed) parts.push(`修正 ${stat.renamed} 个错词`);
+        if (added) parts.push(`新增 ${added} 个词`);
+        if (stat.removed) parts.push(`删除 ${stat.removed} 条旧记录`);
+        if (parts.length) setTimeout(() => toast('词库已升级：' + parts.join('、') + '（学习进度保留）', 4200), 600);
+      } catch (e) {
+        console.warn('词库升级失败，下次启动重试', e);
+      }
+    } else {
+      // 已升级过：只补词源（新装的备份恢复也可能带来没有 source 的词）
+      try { await migrateWordSources(makeBankWordTest(bankMapFrom(bankData))); } catch (e) { /* ignore */ }
+    }
+
     // 词库分组升级（89 单元 → 30 单元）：只改 unit 归属，学习进度保留
-    try {
-      const map = await loadBankMapping();
-      const r = await migrateUnitGrouping(map, BANK_GROUPING);
-      if (r.changed) setTimeout(() => toast(`单元已重新分组为 ${BANK_GROUPING === 2 ? '30' : ''} 单元版，学习进度保留`, 3200), 500);
-    } catch (e) {
-      console.warn('单元分组迁移失败', e);
+    if (S.settings.unitGrouping !== BANK_GROUPING) {
+      try {
+        const map = await loadBankMapping();
+        const r = await migrateUnitGrouping(map, BANK_GROUPING);
+        if (r.changed) setTimeout(() => toast('单元已重新分组为 30 单元版，学习进度保留', 3200), 500);
+      } catch (e) {
+        console.warn('单元分组迁移失败', e);
+      }
     }
   }
 
   bindRerender(renderAll);
   onSystemThemeChange(() => applyTheme(S.settings.theme));
   renderAll();
+  document.documentElement.dataset.appReady = '1';
 
   // 启动时检查一次成就
   try {

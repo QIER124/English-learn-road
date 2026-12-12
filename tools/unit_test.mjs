@@ -195,13 +195,25 @@ ok('游标写入/清理', () => {
   assert.equal(S.settings.cursors['all:alpha'], undefined);
 });
 
-// ---------- 导入查重 ----------
-ok('查重：已存在的单词进 duplicates', () => {
+// ---------- 导入查重（v1.4：同名同义才算重复） ----------
+ok('查重：同名同义进 duplicates，同名不同义放行', () => {
   resetState(mkWords(['apple', 'banana']), {});
-  const { duplicates, fresh } = findDuplicates([{ term: 'Apple', meaning: 'x' }, { term: 'cherry', meaning: 'y' }]);
+  const { duplicates, fresh } = findDuplicates([
+    { term: 'Apple', meaning: 'm-apple' },   // 同名同义 → 重复
+    { term: 'apple', meaning: '苹果（自建释义）' }, // 同名不同义 → 新词
+    { term: 'cherry', meaning: 'y' },
+  ]);
   assert.equal(duplicates.length, 1);
-  assert.equal(fresh.length, 1);
-  assert.equal(fresh[0].term, 'cherry');
+  assert.equal(duplicates[0].meaning, 'm-apple');
+  assert.equal(fresh.length, 2);
+  assert.deepEqual(fresh.map((x) => x.meaning), ['苹果（自建释义）', 'y']);
+});
+
+ok('查重：空词形/空释义不算重复', () => {
+  resetState(mkWords(['apple']), {});
+  const { duplicates, fresh } = findDuplicates([{ term: '', meaning: 'x' }, { term: 'apple', meaning: '同一个释义' }]);
+  assert.equal(duplicates.length, 0);
+  assert.equal(fresh.length, 2); // 空键不参与匹配，交给 importWords 的“词或义为空则跳过”兜底
 });
 
 // ---------- 打卡 ----------
@@ -296,6 +308,148 @@ ok('旧 mode 值迁移为 内容+排序', () => {
   assert.equal(a.order, 'alpha');
   const b = normalizeModeSettings({ mode: 'shuffle' });
   assert.equal(b.order, 'random');
+});
+
+// ============================================================
+// v1.4 新增
+// ============================================================
+import {
+  wordsSorted, paginate, markWordSources, planBankRename, planBankRefresh, wordKey,
+} from '../assets/core/store.js';
+
+ok('wordKey：词+义 归一化（大小写/空格/末尾标点不影响不算？只做大小写与空白）', () => {
+  assert.equal(wordKey(' Apple ', ' 放弃 '), wordKey('apple', '放弃'));
+  assert.notEqual(wordKey('apple', '放弃'), wordKey('apple', '抛弃'));
+});
+
+ok('wordsSorted：base/user 分组 + A→Z + 同名不同义都在', () => {
+  const base = makeWord({ term: 'zebra', meaning: '斑马', source: 'bank' }, 1);
+  const base2 = makeWord({ term: 'apple', meaning: '苹果', source: 'bank' }, 2);
+  const userA = makeWord({ term: 'banana', meaning: '香蕉（自建）', source: 'user' }, 3);
+  const userB = makeWord({ term: 'apple', meaning: '苹果（自建义）', source: 'user' }, 4);
+  resetState([base, base2, userA, userB], {});
+  const s = wordsSorted();
+  assert.deepEqual(s.base.map((w) => w.term), ['apple', 'zebra']);
+  assert.deepEqual(s.user.map((w) => w.term), ['apple', 'banana']);
+  assert.equal(s.base.length + s.user.length, S.words.length);
+});
+
+ok('paginate：每页 50、第 2 页切片、越界钳制、空列表', () => {
+  const list = Array.from({ length: 120 }, (_, i) => ({ i }));
+  const p1 = paginate(list, 1, 50);
+  assert.equal(p1.items.length, 50);
+  assert.equal(p1.pages, 3);
+  assert.equal(p1.from, 0);
+  assert.equal(p1.to, 50);
+  const p2 = paginate(list, 2, 50);
+  assert.equal(p2.items[0].i, 50);
+  assert.equal(p2.items.length, 50);
+  const p9 = paginate(list, 9, 50);
+  assert.equal(p9.page, 3);
+  assert.equal(p9.items.length, 20);
+  const empty = paginate([], 3, 50);
+  assert.equal(empty.pages, 1);
+  assert.equal(empty.page, 1);
+  assert.equal(empty.items.length, 0);
+});
+
+ok('markWordSources：词+义都一致才算内置词', () => {
+  const a = { term: 'chart', meaning: '图 图表', source: '' };
+  const b = { term: 'chart', meaning: '我自己的释义', source: '' };
+  const c = { term: 'abc', meaning: 'x', source: 'user' };
+  const updates = markWordSources([a, b, c], (t, m) => t === 'chart' && m === '图 图表');
+  assert.equal(updates.length, 2);
+  assert.equal(a.source, 'bank');
+  assert.equal(b.source, 'user');
+  assert.equal(c.source, 'user');
+});
+
+const bankMapFixture = new Map([
+  ['chart', { unit: 'Unit 01', phonetic: 'tʃɑ:t', pos: 'n', meaning: '图 图表' }],
+  ['start', { unit: 'Unit 02', phonetic: 'stɑ:t', pos: 'vi', meaning: '开始' }],
+  ['lead', { unit: 'Unit 01', phonetic: 'led,li:d', pos: 'vt', meaning: '带领' }],
+]);
+const legacyFixture = [
+  { from: 'ch', to: 'chart', kind: 'truncated', p: '', pos: 'art.', m: 'tʃɑ:t n.图 图表' },
+  { from: 'le', to: 'lead', kind: 'truncated', p: '', pos: 'ad.', m: 'led,li:d vt.为...带路' },
+];
+
+ok('planBankRename：指纹一致才改名，保留 seq 与进度', () => {
+  const w = makeWord({ term: 'ch', meaning: 'tʃɑ:t n.图 图表', source: '' }, 7);
+  w.reps = 3; w.status = 'learning';
+  const plan = planBankRename([w], bankMapFixture, legacyFixture);
+  assert.equal(plan.renamed.length, 1);
+  assert.equal(plan.renamed[0].to, 'chart');
+  assert.equal(plan.renamed[0].patch.meaning, '图 图表');
+  assert.equal(w.seq, 7);           // 改名不动 seq
+});
+
+ok('planBankRename：用户改过的释义不动；目标已存在则删旧词', () => {
+  const edited = makeWord({ term: 'ch', meaning: '我自己写的释义', source: '' }, 1);
+  const plan = planBankRename([edited], bankMapFixture, legacyFixture);
+  assert.equal(plan.renamed.length, 0);
+  assert.equal(plan.removed.length, 0);
+
+  const mine = makeWord({ term: 'chart', meaning: '图 图表', source: '' }, 2);
+  const junk = makeWord({ term: 'ch', meaning: 'tʃɑ:t n.图 图表', source: '' }, 3);
+  const plan2 = planBankRename([mine, junk], bankMapFixture, legacyFixture);
+  assert.equal(plan2.renamed.length, 0);
+  assert.equal(plan2.removed.length, 1);
+  assert.equal(plan2.removed[0].term, 'ch');
+});
+
+ok('planBankRefresh：只刷新 source=bank，词库没有的删掉', () => {
+  const stale = makeWord({ term: 'chart', meaning: '旧释义', phonetic: '旧', source: 'bank' }, 1);
+  const gone = makeWord({ term: 'gone', meaning: 'x', source: 'bank' }, 2);
+  const mineWord = makeWord({ term: 'chart', meaning: '我的', source: 'user' }, 3);
+  const plan = planBankRefresh([stale, gone, mineWord], bankMapFixture);
+  assert.equal(plan.refreshed.length, 1);
+  assert.equal(plan.refreshed[0].patch.meaning, '图 图表');
+  assert.equal(plan.removed.length, 1);
+  assert.equal(plan.removed[0].term, 'gone');
+});
+
+// ---------- 词库审计规则 ----------
+import { auditWords, isPureTerm, POS_SET } from './lib/bank-rules.mjs';
+
+ok('审计规则：截断词 / 释义混音标 / 缺音标 / 非法词性 / 重复', () => {
+  const rows = [
+    { t: 'chart', p: 'tʃɑ:t', pos: 'n', m: '图 图表', unit: 'Unit 01' },
+    { t: 'ch', p: '', pos: 'art', m: 'tʃɑ:t n.图 图表', unit: 'Unit 01' },  // 截断词 + 释义混音标 + 缺音标
+    { t: 'chart', p: 'tʃɑ:t', pos: 'n', m: '图 图表', unit: 'Unit 02' },   // 重复
+    { t: 'bad word', p: '', pos: 'zz', m: '', unit: 'Unit 03' },           // 词形脏 + 非法词性 + 缺释义
+  ];
+  const r = auditWords(rows);
+  const codes = new Set(r.issues.map((x) => x.code));
+  assert.ok(codes.has('ipa-in-meaning'));
+  assert.ok(codes.has('missing-phonetic'));
+  assert.ok(codes.has('bad-pos'));
+  assert.ok(codes.has('duplicate'));
+  assert.ok(codes.has('empty-meaning'));
+  assert.ok(codes.has('impure-term'));
+  assert.equal(r.total, 4);
+});
+
+ok('审计规则：词形/词性白名单', () => {
+  assert.equal(isPureTerm('chart'), true);
+  assert.equal(isPureTerm("systematic(al)"), true);
+  assert.equal(isPureTerm('a.m'), true);
+  assert.equal(isPureTerm('chart tʃɑ:t'), false);
+  assert.equal(isPureTerm(''), false);
+  assert.ok(POS_SET.has('adj'));
+  assert.ok(POS_SET.has('abbr'));
+});
+
+// ---------- 版本一致性（sw.js 的 citu-vX.Y.Z 与 version.js 的 X.Y 必须一致） ----------
+import { readFileSync } from 'node:fs';
+ok('版本号：sw.js 与 version.js 的 X.Y 一致', () => {
+  const sw = readFileSync(new URL('../sw.js', import.meta.url), 'utf8');
+  const m = sw.match(/citu-v(\d+)\.(\d+)\.(\d+)/);
+  assert.ok(m, 'sw.js 里找不到 citu-vX.Y.Z');
+  const v = readFileSync(new URL('../assets/core/version.js', import.meta.url), 'utf8');
+  const mv = v.match(/APP_VERSION\s*=\s*'(\d+)\.(\d+)\.(\d+)'/);
+  assert.ok(mv, 'version.js 里找不到 APP_VERSION');
+  assert.equal(m[1] + '.' + m[2], mv[1] + '.' + mv[2], '主线版本号必须一致');
 });
 
 console.log(`\nRESULT passed=${passed}`);

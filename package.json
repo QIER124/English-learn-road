@@ -5,6 +5,12 @@
   "type": "module",
   "description": "词途 —— 一个人的英语单词学习 PWA（免构建，纯静态）",
   "scripts": {
-    "start": "python -m http.server 8765"
+    "start": "python -m http.server 8765",
+    "test": "node tools/unit_test.mjs",
+    "check:bank": "node tools/check-bank.mjs",
+    "check:articles": "node tools/check-articles.mjs",
+    "check:layout": "node tools/layout-check.mjs",
+    "smoke:upgrade": "node tools/smoke-upgrade.mjs",
+    "audit:bank": "node tools/audit-bank.mjs --strict"
   }
 }

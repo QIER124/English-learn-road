@@ -212,18 +212,20 @@ export function render(root) {
     ),
   ));
 
-  // ---- 近 14 天 ----
+  // ---- 近 14 天（标签隔天显示 + 今天，避免 14 个日期挤在一起） ----
   const max = Math.max(...week.map((d) => d.count), 1);
-  const bars = el('div', { class: 'bars' });
+  const bars = el('div', { class: 'bars bars-14' });
   week.forEach((d, i) => {
     const h = Math.round((d.count / max) * 100);
+    const last = i === week.length - 1;
+    const label = last ? '今天' : (i % 2 === 0 ? d.key.slice(8) : '');
     bars.appendChild(el('div', { class: 'col' },
       el('div', {
         class: 'b' + (d.count ? '' : ' zero'),
         style: { height: `${Math.max(d.count ? 4 : 2, h)}%` },
         title: `${d.key}：${d.count} 词`,
       }),
-      el('span', { class: 'lbl', text: i === week.length - 1 ? '今天' : d.key.slice(5).replace('-', '/') }),
+      el('span', { class: 'lbl', text: label }),
     ));
   });
   root.appendChild(el('div', { class: 'card' },
@@ -261,7 +263,7 @@ export function render(root) {
   if (ups.length > 1) {
     const box = el('div', { class: 'unit-progress' });
     for (const u of ups) {
-      box.appendChild(el('div', { class: 'unit-row' },
+      box.appendChild(el('div', { class: 'unit-row' + (u.unit === '未分单元' ? ' pending' : '') },
         el('span', { class: 'name', text: u.unit }),
         el('div', { class: 'progress-track' },
           el('i', { style: { width: `${pct(u.learned, u.total)}%` } })),
