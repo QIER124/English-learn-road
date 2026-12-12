@@ -38,15 +38,24 @@ assets/   data/   icons/
 
 3. 点主屏幕上的「词途」图标打开，就是独立 App 了（无浏览器地址栏、可离线）。
 
-### 怎么传到 GitHub Pages（最省事）
+### 怎么传到 GitHub Pages（已配好一键发布）
 
-1. 注册 github.com，新建一个仓库（Public）。
-2. 网页上 Add file → Upload files，把 `index.html`、`manifest.webmanifest`、`sw.js`、`package.json` 和 `assets`、`data`、`icons` 三个文件夹一起拖进去，提交。
-3. 仓库 Settings → Pages → Source 选 "Deploy from a branch"，Branch 选 main、目录选 /(root)，Save。
-4. 等 1 分钟，得到地址形如 `https://你的用户名.github.io/仓库名/`。
-5. 手机打开 → 安装。
+这个 App 的源头目录就是本目录（`E:\AI\projects\word-app`），对应线上仓库 `QIER124/English-learn-road`，线上地址：
 
-> 每次改了代码 / 词库，重新上传覆盖，手机刷新就是新版（不用重装）。
+```
+https://qier124.github.io/English-learn-road/
+```
+
+发布（改完代码 / 词库之后）：
+
+```
+powershell -NoProfile -ExecutionPolicy Bypass -File E:\AI\tools\deploy-word-app.ps1
+```
+
+脚本会自动：把 `sw.js` 的缓存版本号 +1（手机才会丢旧缓存）→ 提交 → 推送 → 打印线上地址。Pages 构建 1–3 分钟，手机下拉刷新即见新版。
+
+首次部署（只有一次）需要：新建 Public 仓库 `English-learn-road` → 在本目录 `git remote add origin https://github.com/QIER124/English-learn-road.git` → 推送 → 仓库 Settings → Pages → Source 选 `main` / `/(root)`。
+
 
 ## 数据怎么流动（电脑 ↔ 手机）
 
