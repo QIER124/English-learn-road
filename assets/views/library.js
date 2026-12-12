@@ -3,7 +3,7 @@
 // 导入分四类：单词（粘贴）/ 文件 / 句子（粘贴）/ 文章（表单）
 // ============================================================
 
-import { S, addWord, updateWord, removeWord, importWords, importSentences, addArticle } from '../core/store.js';
+import { S, addWord, updateWord, removeWord, importWords, importSentences, addArticle, findDuplicates } from '../core/store.js';
 import { el, icon, toast, openSheet, confirmSheet } from '../ui/dom.js';
 import { ui, rerender } from '../core/state.js';
 import {
@@ -114,11 +114,10 @@ export function openEditor(word) {
 // ------------------------------------------------------------
 function modePicker(onChange) {
   const mods = [
-    { id: 'merge', title: '合并更新（推荐）', desc: '按单词匹配：已有的补充信息，新词加入词库；学习进度保留。' },
-    { id: 'append', title: '只添加新词', desc: '已存在的单词原样跳过，不覆盖任何内容。' },
+    { id: 'append', title: '只新增（推荐）', desc: '已存在的单词会被拒绝导入，只加入新词。' },
     { id: 'replace', title: '覆盖整个词库', desc: '先清空所有单词和学习记录，再导入。慎用！' },
   ];
-  let mode = 'merge';
+  let mode = 'append';
   const wrap = el('div', { class: 'radio-list', style: { marginTop: '4px' } });
   for (const m of mods) {
     const input = el('input', { type: 'radio', name: 'import-mode-' + Math.random().toString(36).slice(2), value: m.id, checked: m.id === mode });
@@ -140,6 +139,10 @@ function modePicker(onChange) {
   return { node: wrap, get mode() { return mode; } };
 }
 
+/**
+ * 导入：已有单词一律拒绝（提醒 + 只导新词）。
+ * 覆盖模式仍需二次确认。
+ */
 async function doImport(items, mode) {
   if (mode === 'replace') {
     const ok = await confirmSheet({
@@ -148,8 +151,29 @@ async function doImport(items, mode) {
       okText: '覆盖', danger: true,
     });
     if (!ok) return null;
+    const r = await importWords(items, 'replace');
+    return { ...r, duplicates: [] };
   }
-  return importWords(items, mode);
+
+  const { duplicates, fresh } = findDuplicates(items);
+  if (!fresh.length) {
+    await confirmSheet({
+      title: '这些单词已经存在',
+      message: `${duplicates.slice(0, 5).map((d) => d.term).join('、')}${duplicates.length > 5 ? ' 等' : ''} 共 ${duplicates.length} 个已经在词库里，全部拒绝导入。`,
+      okText: '知道了', danger: false,
+    });
+    return null;
+  }
+  if (duplicates.length) {
+    const ok = await confirmSheet({
+      title: '有重复单词，将拒绝导入',
+      message: `已存在 ${duplicates.length} 个：${duplicates.slice(0, 5).map((d) => d.term).join('、')}${duplicates.length > 5 ? ' 等' : ''}。这些不会被导入，其余 ${fresh.length} 个新词继续导入？`,
+      okText: '只导入新词',
+    });
+    if (!ok) return null;
+  }
+  const r = await importWords(fresh, 'append');
+  return { ...r, skipped: Math.max(r.skipped || 0, duplicates.length), duplicates };
 }
 
 function openImport() {

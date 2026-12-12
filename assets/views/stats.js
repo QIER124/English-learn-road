@@ -2,8 +2,11 @@
 // 统计页 —— 学习状态可视化
 // ============================================================
 
-import { S, todayStats, counts, streak, dailyCounts, forecast, unitProgress } from '../core/store.js';
-import { el, icon, pct } from '../ui/dom.js';
+import { S, todayStats, counts, streak, dailyCounts, forecast, unitProgress,
+  isCheckedInToday, checkinToday, checkinStreak, lastRound } from '../core/store.js';
+import { el, icon, pct, toast } from '../ui/dom.js';
+import { rerender } from '../core/state.js';
+import { dayKey, DAY } from '../core/srs.js';
 
 function statCard(key, value, unit, accent) {
   return el('div', { class: 'stat' },
@@ -18,6 +21,59 @@ export function render(root) {
   const c = counts();
   const days = streak();
   const week = dailyCounts(14);
+
+  // ---- 打卡 ----
+  const checkins = S.settings.checkins || [];
+  const checkedToday = isCheckedInToday();
+  const checkinDays = new Set(checkins.map((c) => c.date));
+  const dots = el('div', { class: 'checkin-dots' });
+  for (let i = 13; i >= 0; i -= 1) {
+    const ts = Date.now() - i * DAY;
+    dots.appendChild(el('span', {
+      class: 'dot' + (checkinDays.has(dayKey(ts)) ? ' on' : ''),
+      title: dayKey(ts),
+    }));
+  }
+  const recent = checkins.slice(-5).reverse();
+  const checkinCard = el('div', { class: 'card' },
+    el('div', { class: 'row between', style: { gap: '8px' } },
+      el('div', {},
+        el('div', { style: { fontWeight: '600' }, text: checkedToday ? '今天已打卡 ✅' : '今天还没打卡' }),
+        el('div', { class: 'tiny muted', text: `累计 ${checkins.length} 天 · 连续 ${checkinStreak()} 天` }),
+      ),
+      checkedToday ? null : el('button', {
+        class: 'btn primary sm', type: 'button',
+        onclick: () => {
+          const r = checkinToday();
+          if (r.ok) toast(`已打卡：昨天新词 ${r.rec.prevNew} · 复习 ${r.rec.prevReview} · 合计 ${r.rec.prevTotal}`, 3200);
+          else toast('今天已经打过卡了', 2200);
+          rerender();
+        },
+      }, '打卡'),
+    ),
+    dots,
+    recent.length
+      ? el('div', { style: { marginTop: '10px' } },
+        el('div', { class: 'tiny muted', text: '最近打卡（打卡时统计的"前一天"数据）' }),
+        ...recent.map((c) => el('div', { class: 'tiny', style: { marginTop: '4px' } },
+          `${c.date} · 新词 ${c.prevNew} · 复习 ${c.prevReview} · 合计 ${c.prevTotal}`)),
+      )
+      : el('p', { class: 'tiny muted', style: { margin: '10px 0 0' }, text: '还没打过卡。每天学完点一下「打卡」，会记录前一天背了多少。' }),
+  );
+  root.appendChild(checkinCard);
+
+  // ---- 最近一轮结算 ----
+  const lr = lastRound();
+  if (lr) {
+    root.appendChild(el('div', { class: 'card flat' },
+      el('div', { class: 'row between', style: { gap: '8px' } },
+        el('b', { text: '最近一轮结算' }),
+        el('span', { class: 'chip', text: lr.date }),
+      ),
+      el('div', { class: 'tiny muted', style: { marginTop: '6px' } },
+        `${lr.order === 'alpha' ? '顺序' : lr.order === 'alphaDesc' ? '倒序' : '乱序'} · ${lr.total} 词 · 用时约 ${lr.durationMin} 分钟 · 记住 ${pct((lr.tally.good || 0) + (lr.tally.easy || 0), lr.total)}%`),
+    ));
+  }
 
   // ---- 顶部四张卡 ----
   root.appendChild(el('div', { class: 'stat-grid' },

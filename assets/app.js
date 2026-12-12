@@ -3,7 +3,7 @@
 // ============================================================
 
 import {
-  S, init, todayStats, counts, streak, saveSettings, migrateUnitGrouping, reviewBuckets,
+  S, init, todayStats, counts, streak, saveSettings, migrateUnitGrouping, reviewBuckets, flushSettings,
 } from './core/store.js';
 import { dayKey } from './core/srs.js';
 import { applyTheme, onSystemThemeChange } from './core/theme.js';
@@ -156,8 +156,11 @@ async function boot() {
     if (document.visibilityState === 'visible') {
       maybeNotify();
       if (ui.view === 'study') renderAll();
+    } else {
+      flushSettings();
     }
   });
+  window.addEventListener('pagehide', () => { flushSettings(); });
   setTimeout(maybeNotify, 1500);
 
   // 注册 Service Worker（离线可用）

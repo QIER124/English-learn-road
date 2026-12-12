@@ -1,27 +1,32 @@
 // ============================================================
 // 学习页 —— 一张卡片，四个按钮
-// 设计要点：
-//   * 打分后"先跳转、后落盘"：界面立刻翻到下一张，写库在后台，失败回滚
-//   * 只重绘学习页自己的区域，不整页重建（不闪、不丢滚动位置）
-//   * 单元模式：顶部可看本单元文章（内置 2 篇 + 自己导入的）
+// v1.2：内容(今日任务/全部/单元/错词) + 排序(A→Z / Z→A / 乱序) 两行；
+//       切换立即生效；顺序/倒序各自记进度，乱序每次从头；
+//       轮回结算；打卡入口。
 // ============================================================
 
 import {
   S, answerNow, saveSettings, counts, todayStats, buildStudyQueue,
-  reviewBuckets, todayGoal, advanceUnitCursor, shuffleArr,
+  updateCursor, clearCursor, cursorKey, settleRound, roundNumber,
+  checkinToday, isCheckedInToday, reviewBuckets, todayGoal,
+  advanceUnitCursor,
 } from '../core/store.js';
 import { GRADES, intervalLabel } from '../core/srs.js';
 import { el, icon, toast, pct } from '../ui/dom.js';
 import { rerender, go } from '../core/state.js';
 import { speak, stop, hasVoice } from '../core/tts.js';
 
-const MODES = [
+const CONTENTS = [
   { id: 'daily', label: '今日任务' },
-  { id: 'seq', label: '顺序' },
-  { id: 'desc', label: '倒序' },
-  { id: 'shuffle', label: '乱序' },
+  { id: 'all', label: '全部' },
   { id: 'unit', label: '单元' },
   { id: 'wrong', label: '错词' },
+];
+
+const ORDERS = [
+  { id: 'alpha', label: '顺序 A→Z' },
+  { id: 'alphaDesc', label: '倒序 Z→A' },
+  { id: 'random', label: '乱序' },
 ];
 
 const session = {
@@ -34,60 +39,79 @@ const session = {
   started: 0,
   spoken: -1,
   seed: 0,
+  round: false,
+  settled: false,
 };
 
-// 只复习到期词的临时模式
 let reviewOnly = false;
-
-// 文章资源（内置）
 let articlesData = null;
 let articlesLoading = null;
-// 文章面板状态
 const panel = { tab: 0, showZh: false, open: false };
-
-// 当前挂载的节点
 let hosts = null; // { root, key, head, body }
 
 function currentMode() {
   if (reviewOnly) return 'reviewDue';
-  const m = S.settings.mode;
-  return MODES.some((x) => x.id === m) ? m : 'daily';
+  return CONTENTS.some((x) => x.id === S.settings.mode) ? S.settings.mode : 'daily';
+}
+
+function currentOrder() {
+  return ORDERS.some((x) => x.id === S.settings.order) ? S.settings.order : 'alpha';
 }
 
 function buildQueue(mode) {
   if (mode === 'reviewDue') {
-    return S.words
-      .filter((w) => w.lastAt > 0 && w.due <= Date.now())
-      .sort((a, b) => a.due - b.due);
+    return S.words.filter((w) => w.lastAt > 0 && w.due <= Date.now()).sort((a, b) => a.due - b.due);
   }
-  if (mode === 'shuffle') {
-    const base = S.words.filter((w) => w.status !== 'mastered');
-    // 用 seed 让"每次进入乱序"都真的重洗
-    const arr = shuffleArr(base);
-    if (session.seed % 2 === 1) arr.reverse();
-    return arr;
-  }
-  return buildStudyQueue(mode);
+  return buildStudyQueue(mode, Date.now(), { order: currentOrder(), round: session.round });
 }
 
 function ensureSession(mode) {
-  const key = [mode, S.settings.unit, S.settings.dailyNew, S.settings.dailyReview,
-    S.settings.goalMode, S.settings.unitsPerDay, S.settings.unitCursor, session.seed].join('|');
+  const key = [mode, currentOrder(), session.round ? 'R' : 'N', S.settings.unit,
+    S.settings.dailyNew, S.settings.dailyReview, S.settings.goalMode,
+    S.settings.unitsPerDay, S.settings.unitCursor, session.seed].join('|');
   if (session.key === key) return;
   session.key = key;
   session.queue = buildQueue(mode);
   session.idx = 0;
   session.revealed = false;
   session.done = false;
+  session.settled = false;
   session.tally = { again: 0, hard: 0, good: 0, easy: 0 };
   session.started = Date.now();
   session.spoken = -1;
 }
 
-function restart() {
+function remount() {
   session.key = '';
-  session.seed += 1;
   render(hosts && hosts.root);
+}
+
+function restart() {
+  session.seed += 1;
+  session.settled = false;
+  remount();
+}
+
+function persist(patch) {
+  saveSettings(patch).catch((e) => toast('设置保存失败：' + (e && e.message ? e.message : e)));
+}
+
+// 切换内容 / 排序：先改内存 + 立即重绘，再后台落盘
+function switchContent(id) {
+  if (id === S.settings.mode) { restart(); return; }
+  session.round = false;
+  S.settings.mode = id;
+  remount();
+  persist({ mode: id });
+}
+
+function switchOrder(id) {
+  if (id === S.settings.order) { restart(); return; }
+  session.round = false;
+  S.settings.order = id;
+  session.seed += 1;
+  remount();
+  persist({ order: id });
 }
 
 function speakWord(rate = S.settings.speechRate || 1.0) {
@@ -103,13 +127,28 @@ function speakWord(rate = S.settings.speechRate || 1.0) {
 function grade(g) {
   const w = session.queue[session.idx];
   if (!w) return;
-  const r = answerNow(w.id, g, currentMode());
+  const mode = currentMode();
+  const r = answerNow(w.id, g, mode);
   if (!r) return;
+
+  // 进度记忆：顺序/倒序各记各的；乱序与轮回不记
+  const trackKey = (!session.round && (mode === 'daily' || mode === 'all') && currentOrder() !== 'random')
+    ? cursorKey(mode, currentOrder())
+    : '';
+  if (trackKey) updateCursor(trackKey, w.seq);
+
+  // 自动打卡：当天第一次答题时记一次
+  if (S.settings.autoCheckin && !isCheckedInToday()) {
+    const c = checkinToday();
+    if (c.ok) toast('已自动打卡 ✅', 1600);
+  }
+
   session.tally[g] += 1;
   session.idx += 1;
   session.revealed = false;
   if (session.idx >= session.queue.length) {
     session.done = true;
+    if (trackKey) clearCursor(trackKey);
     advanceUnitCursor().catch(() => {});
   }
   if (navigator.vibrate) navigator.vibrate(6);
@@ -124,6 +163,31 @@ function reveal() {
   if (session.revealed) return;
   session.revealed = true;
   paintBody();
+}
+
+function tallyTotal() {
+  const t = session.tally;
+  return t.again + t.hard + t.good + t.easy;
+}
+
+function settle() {
+  const rec = settleRound({
+    mode: session.round ? 'all' : currentMode(),
+    order: currentOrder(),
+    total: tallyTotal(),
+    tally: session.tally,
+    durationMin: Math.max(1, Math.round((Date.now() - session.started) / 60000)),
+  });
+  session.settled = true;
+  toast(`已结算：第 ${(S.settings.roundCount || {})[rec.order]} 轮 · ${rec.total} 词`, 2600);
+  paintBody();
+}
+
+function startRound() {
+  session.round = true;
+  session.seed += 1;
+  remount();
+  toast(`第 ${roundNumber(currentOrder()) + 1} 轮开始（全部单词）`, 2200);
 }
 
 // ------------------------------------------------------------
@@ -146,11 +210,10 @@ function articlesFor(unit) {
 }
 
 function renderArticleText(text, unitWords) {
-  const nodes = [];
   const re = /[A-Za-z][A-Za-z'-]*/g;
+  const frag = el('span');
   let last = 0;
   let m;
-  const frag = el('span');
   while ((m = re.exec(text))) {
     if (m.index > last) frag.appendChild(document.createTextNode(text.slice(last, m.index)));
     const word = m[0];
@@ -170,27 +233,25 @@ function renderArticleText(text, unitWords) {
     last = m.index + word.length;
   }
   if (last < text.length) frag.appendChild(document.createTextNode(text.slice(last)));
-  nodes.push(frag);
-  return el('div', { class: 'article-text' }, ...nodes);
+  return el('div', { class: 'article-text' }, frag);
 }
 
 function articlePanel(unit) {
   const unitWords = new Set(S.words.filter((w) => w.unit === unit).map((w) => w.term.toLowerCase()));
   const box = el('div', { class: 'card flat article-panel' });
-  const head = el('div', { class: 'row between', style: { gap: '8px' } },
+  box.appendChild(el('div', { class: 'row between', style: { gap: '8px' } },
     el('b', { text: '📖 本单元文章' }),
     el('button', {
       class: 'btn sm', type: 'button',
       onclick: () => { panel.open = !panel.open; paintBody(); },
     }, panel.open ? '收起' : '展开'),
-  );
-  box.appendChild(head);
+  ));
   if (!panel.open) return box;
 
   const list = articlesFor(unit);
   if (!list.length) {
     box.appendChild(el('p', { class: 'tiny muted', style: { marginTop: '8px' } },
-      '本单元还没有文章。可以用 tools/generate-articles.mjs 生成，或在「词库 → 导入 → 文章」里自己导入。'));
+      '本单元还没有文章。可以自己导入，或用 tools/generate-articles.mjs 生成。'));
     return box;
   }
   const tabIdx = Math.min(panel.tab, list.length - 1);
@@ -200,13 +261,12 @@ function articlePanel(unit) {
     tabs.appendChild(el('button', {
       type: 'button', 'aria-pressed': String(i === tabIdx),
       onclick: () => { panel.tab = i; paintBody(); },
-    }, a.source === 'user' ? `我导入的${list.filter((x) => x.source === 'user').length > 1 ? i + 1 : ''}` : `文章 ${i + 1}`));
+    }, a.source === 'user' ? '我导入的' : `文章 ${i + 1}`));
   });
   box.appendChild(tabs);
   box.appendChild(el('div', { style: { marginTop: '8px', fontWeight: '600' }, text: art.title || '' }));
   if (art.titleZh) box.appendChild(el('div', { class: 'tiny muted', text: art.titleZh }));
-
-  const actions = el('div', { class: 'row', style: { gap: '6px', marginTop: '6px', flexWrap: 'wrap' } },
+  box.appendChild(el('div', { class: 'row', style: { gap: '6px', marginTop: '6px', flexWrap: 'wrap' } },
     el('button', {
       class: 'btn sm', type: 'button',
       onclick: () => { panel.showZh = !panel.showZh; paintBody(); },
@@ -225,8 +285,7 @@ function articlePanel(unit) {
         paintBody();
       },
     }, '删除') : null,
-  );
-  box.appendChild(actions);
+  ));
   box.appendChild(panel.showZh
     ? el('div', { class: 'article-text zh' }, art.textZh || '（暂无翻译）')
     : renderArticleText(art.text, unitWords));
@@ -245,39 +304,55 @@ function buildSkeleton(root) {
   hosts = { root, key: session.key, head, body };
 }
 
+function segRow(items, active, onPick) {
+  const seg = el('div', { class: 'seg', role: 'group' });
+  for (const it of items) {
+    seg.appendChild(el('button', {
+      type: 'button',
+      'aria-pressed': String(it.id === active),
+      onclick: () => onPick(it.id),
+    }, it.label));
+  }
+  return seg;
+}
+
 function paintHeader() {
   const head = hosts.head;
   head.replaceChildren();
   const mode = currentMode();
+  const order = currentOrder();
 
   if (reviewOnly) {
     head.appendChild(el('div', { class: 'row between card flat', style: { padding: '10px 12px' } },
       el('span', { text: '📚 只复习到期词' }),
       el('button', {
         class: 'btn sm', type: 'button',
-        onclick: () => { reviewOnly = false; session.key = ''; render(hosts.root); },
+        onclick: () => { reviewOnly = false; remount(); },
       }, '退出'),
     ));
     return;
   }
 
-  const seg = el('div', { class: 'seg', role: 'group', 'aria-label': '学习模式' });
-  for (const m of MODES) {
-    seg.appendChild(el('button', {
-      type: 'button',
-      'aria-pressed': String(m.id === mode),
-      onclick: () => {
-        if (m.id === mode) { // 再点一次 = 重开这一轮（乱序会重洗）
-          session.seed += 1;
-          session.key = '';
-          render(hosts.root);
-          return;
-        }
-        saveSettings({ mode: m.id });
-      },
-    }, m.label));
-  }
-  head.appendChild(seg);
+  head.appendChild(segRow(CONTENTS, mode, switchContent));
+
+  const rowB = el('div', { class: 'row', style: { gap: '6px', marginTop: '8px', flexWrap: 'wrap' } });
+  const orderSeg = segRow(ORDERS, order, switchOrder);
+  orderSeg.style.flex = '1';
+  orderSeg.style.minWidth = '150px';
+  rowB.appendChild(orderSeg);
+  rowB.appendChild(el('button', {
+    class: 'btn sm', type: 'button', title: '全部单词从头再背一轮',
+    onclick: () => startRound(),
+  }, `轮回${roundNumber(order) ? ` · 第${roundNumber(order)}轮` : ''}`));
+  rowB.appendChild(el('button', {
+    class: 'btn sm', type: 'button',
+    onclick: () => {
+      const r = checkinToday();
+      toast(r.ok ? `已打卡 ✅ 昨天：新词 ${r.rec.prevNew} · 复习 ${r.rec.prevReview} · 合计 ${r.rec.prevTotal}` : '今天已经打过卡了', 3000);
+      paintHeader();
+    },
+  }, isCheckedInToday() ? '已打卡' : '打卡'));
+  head.appendChild(rowB);
 
   if (mode === 'unit') {
     head.appendChild(el('div', { class: 'row', style: { marginTop: '8px' } },
@@ -285,7 +360,7 @@ function paintHeader() {
       (() => {
         const sel = el('select', {
           class: 'input', style: { flex: '1', padding: '8px 10px' },
-          onchange: (e) => saveSettings({ unit: e.target.value }),
+          onchange: (e) => { S.settings.unit = e.target.value; session.seed += 1; remount(); persist({ unit: e.target.value }); },
         });
         sel.appendChild(el('option', { value: 'all', selected: S.settings.unit === 'all' }, `全部单元（${S.units.length}）`));
         for (const u of S.units) {
@@ -295,7 +370,7 @@ function paintHeader() {
         return sel;
       })(),
     ));
-    head.appendChild(el('p', { class: 'tiny muted', style: { margin: '6px 2px 0' }, text: '单元内按原始顺序排列，不受「顺序 / 倒序 / 乱序」影响。' }));
+    head.appendChild(el('p', { class: 'tiny muted', style: { margin: '6px 2px 0' }, text: '单元内固定按原始顺序，不受排序影响，也不记进度。' }));
   }
 }
 
@@ -317,7 +392,7 @@ function reminderCard() {
       ),
       b.due > 0 ? el('button', {
         class: 'btn primary sm', type: 'button',
-        onclick: () => { reviewOnly = true; session.key = ''; render(hosts.root); },
+        onclick: () => { reviewOnly = true; remount(); },
       }, '开始复习') : null,
     ),
   );
@@ -327,7 +402,6 @@ function paintBody() {
   const body = hosts.body;
   body.replaceChildren();
   const mode = currentMode();
-
   const goal = todayGoal();
   const rem = reminderCard();
   if (rem) body.appendChild(rem);
@@ -348,10 +422,9 @@ function paintBody() {
   body.appendChild(el('div', { class: 'progress-line' },
     el('span', { class: 'mono', text: `${pos} / ${total}` }),
     el('div', { class: 'progress-track' }, el('i', { style: { width: `${pct(session.idx, total)}%` } })),
-    el('span', { text: goal.label }),
+    el('span', { text: session.round ? `轮回 · ${goal.label}` : goal.label }),
   ));
 
-  // 单元模式：先放文章面板（文章数据异步加载，只在还没加载时触发一次重绘）
   if (mode === 'unit' && w.unit && S.settings.unit !== 'all') {
     if (!articlesData) loadArticles().then(() => { if (hosts) paintBody(); }).catch(() => {});
     body.appendChild(articlePanel(w.unit));
@@ -359,10 +432,7 @@ function paintBody() {
 
   const card = el('div', { class: 'word-card' });
   const main = el('div', { class: 'word-main' });
-  main.appendChild(el('div', {
-    class: 'word-term', text: w.term,
-    onclick: () => speakWord(1.0),
-  }));
+  main.appendChild(el('div', { class: 'word-term', text: w.term, onclick: () => speakWord(1.0) }));
   if (S.settings.showPhonetic && w.phonetic) {
     main.appendChild(el('div', { class: 'word-phonetic', text: `/${w.phonetic}/` }));
   }
@@ -371,7 +441,6 @@ function paintBody() {
     w.status === 'new' ? el('span', { class: 'chip new', text: '新词' }) : null,
     w.lapses > 0 ? el('span', { class: 'chip learning', text: `遗忘 ${w.lapses} 次` }) : null,
   ));
-
   main.appendChild(el('div', { class: 'speak-row' },
     el('button', { class: 'speak-btn', type: 'button', onclick: (e) => { e.stopPropagation(); speakWord(1.0); } },
       icon('speaker', 15), ' 发音'),
@@ -404,15 +473,13 @@ function paintBody() {
     }
     card.appendChild(ans);
   }
-
   body.appendChild(card);
 
   if (session.revealed) {
     const bar = el('div', { class: 'grade-bar' });
     for (const [g, meta] of Object.entries(GRADES)) {
       bar.appendChild(el('button', {
-        class: 'grade', type: 'button', dataset: { g },
-        onclick: () => grade(g),
+        class: 'grade', type: 'button', dataset: { g }, onclick: () => grade(g),
       },
         el('span', { text: meta.label }),
         el('small', { text: intervalLabel(w, g) }),
@@ -436,13 +503,26 @@ function paintBody() {
 
 function finishCard(mode) {
   const t = session.tally;
-  const total = t.again + t.hard + t.good + t.easy;
+  const total = tallyTotal();
   const minutes = Math.max(1, Math.round((Date.now() - session.started) / 60000));
   const good = t.good + t.easy;
   const goal = todayGoal();
+  const actions = el('div', { class: 'sheet-actions' },
+    el('button', { class: 'btn', onclick: restart }, '再来一轮'),
+    el('button', {
+      class: 'btn primary', type: 'button',
+      onclick: () => {
+        if (!session.settled) settle();
+        startRound();
+      },
+    }, '结算 + 轮回重背'),
+  );
+  if (!session.settled) {
+    actions.insertBefore(el('button', { class: 'btn', type: 'button', onclick: () => settle() }, '结算本轮'), actions.firstChild);
+  }
   return el('div', { class: 'card finish' },
-    el('div', { class: 'big', text: '🎉' }),
-    el('h3', { text: mode === 'daily' || mode === 'reviewDue' ? '今天的任务完成' : '这一轮完成了' }),
+    el('div', { class: 'big', text: session.round ? '🔄' : '🎉' }),
+    el('h3', { text: session.round ? `第 ${roundNumber(currentOrder())} 轮完成` : '这一轮完成了' }),
     el('p', { class: 'muted tiny', text: `共 ${total} 词 · 用时约 ${minutes} 分钟 · 记住 ${pct(good, total)}% · ${goal.label}` }),
     el('div', { class: 'row', style: { justifyContent: 'center', gap: '16px', margin: '14px 0 4px', flexWrap: 'wrap' } },
       statPill('忘记', t.again, 'var(--danger)'),
@@ -450,9 +530,10 @@ function finishCard(mode) {
       statPill('记得', t.good, 'var(--accent)'),
       statPill('简单', t.easy, 'var(--ok)'),
     ),
-    el('div', { class: 'sheet-actions' },
-      el('button', { class: 'btn', onclick: restart }, '再来一轮'),
-      el('button', { class: 'btn primary', onclick: () => go('stats') }, '看统计'),
+    session.settled ? el('p', { class: 'tiny muted', text: '本轮已结算（可在统计页看到记录）' }) : null,
+    actions,
+    el('div', { class: 'row', style: { justifyContent: 'center', marginTop: '10px' } },
+      el('button', { class: 'btn sm', onclick: () => go('stats') }, '看统计'),
     ),
   );
 }
@@ -473,13 +554,11 @@ function emptyCard(mode) {
       big: c.due > 0 ? '📚' : '✅',
       title: c.due > 0 ? `还有 ${c.due} 个词等着复习` : '今天的任务已完成',
       desc: c.due > 0
-        ? '它们还没到复习时间，稍后再来。也可以切到「顺序」随便过一遍。'
+        ? '它们还没到复习时间，稍后再来。也可以切到「全部」随便过一遍。'
         : `今日已学 ${ts.reviewed} 词（${goal.label}）。明天再来吧，记忆需要间隔。`,
     },
     reviewDue: { big: '✅', title: '没有到期的词', desc: '记忆节奏还没到，明天再来。' },
-    seq: { big: '📖', title: '没有可学的词', desc: '词库是空的，去「词库」导入单词，或先载入内置词库。' },
-    desc: { big: '📖', title: '没有可学的词', desc: '词库是空的，先去导入单词吧。' },
-    shuffle: { big: '🎲', title: '没有可学的词', desc: '词库是空的，先去导入单词吧。' },
+    all: { big: '📖', title: '没有可学的词', desc: '词库是空的，去「词库」导入单词，或先载入内置词库。' },
     unit: { big: '🗂', title: '这个单元没有单词', desc: '换一个单元，或者在「词库」里导入带单元列的词表。' },
     wrong: { big: '🌱', title: '还没有错词', desc: '答「忘记」的词会进到这里，方便集中攻克。' },
   }[mode] || { big: '📖', title: '没有可学的词', desc: '去词库导入单词吧。' };
@@ -506,7 +585,6 @@ export function render(root) {
   paintBody();
 }
 
-// 键盘：空格翻面，1~4 打分
 export function handleKey(e) {
   if (e.target && /INPUT|TEXTAREA|SELECT/.test(e.target.tagName)) return;
   if (session.done || !session.queue.length) return;
@@ -522,4 +600,4 @@ export function handleKey(e) {
   }
 }
 
-export { stop };
+export { stop, rerender };

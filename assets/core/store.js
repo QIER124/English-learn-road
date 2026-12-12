@@ -13,8 +13,9 @@ export const DEFAULT_SETTINGS = {
   goalMode: 'words',   // words | units
   unitsPerDay: 1,      // 按单元模式：每天学几个单元
   unitCursor: '',      // 按单元模式：当前推进到的单元
-  order: 'alpha',      // 顺序模式的排序：alpha | alphaDesc
-  mode: 'daily',       // 上次使用的学习模式
+  order: 'alpha',      // 排序：alpha（A→Z）| alphaDesc（Z→A）| random（乱序）
+  mode: 'daily',       // 内容：daily（今日任务）| all（全部）| unit | wrong
+  cursors: {},         // 进度记忆：{ "daily:alpha": lastSeq, "all:alphaDesc": lastSeq }
   unit: 'all',
   autoSpeak: false,    // 出现新卡时自动发音
   speechRate: 1.0,     // 朗读语速
@@ -23,8 +24,27 @@ export const DEFAULT_SETTINGS = {
   notifyEnabled: false,
   notifyAt: '20:30',
   lastNotifiedDay: '',
+  autoCheckin: true,   // 当天首次答题自动打卡
+  checkins: [],        // [{date, at, prevDate, prevNew, prevReview, prevTotal}]
+  rounds: [],          // 结算记录 [{id, date, at, mode, order, total, tally, durationMin}]
+  roundCount: {},      // 轮回次数：{ alpha: 3 }
   unitGrouping: 1,     // 词库单元分组版本（2 = 30 单元版），用于触发迁移
 };
+
+/** 旧版本 mode 值（seq/desc/shuffle）迁移成「内容 + 排序」两维 */
+export function normalizeModeSettings(settings) {
+  const s = { ...settings };
+  if (s.mode === 'seq') { s.mode = 'all'; s.order = 'alpha'; }
+  else if (s.mode === 'desc') { s.mode = 'all'; s.order = 'alphaDesc'; }
+  else if (s.mode === 'shuffle') { s.mode = 'all'; s.order = 'random'; }
+  if (!['daily', 'all', 'unit', 'wrong'].includes(s.mode)) s.mode = 'daily';
+  if (!['alpha', 'alphaDesc', 'random'].includes(s.order)) s.order = 'alpha';
+  if (!s.cursors || typeof s.cursors !== 'object') s.cursors = {};
+  if (!Array.isArray(s.checkins)) s.checkins = [];
+  if (!Array.isArray(s.rounds)) s.rounds = [];
+  if (!s.roundCount || typeof s.roundCount !== 'object') s.roundCount = {};
+  return s;
+}
 
 export const S = {
   words: [],
@@ -55,7 +75,7 @@ export async function init() {
   S.logs = (logs || []).sort((a, b) => a.ts - b.ts);
   S.sentences = (sentences || []).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
   S.articles = (articles || []).sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
-  S.settings = { ...DEFAULT_SETTINGS, ...(settings || {}) };
+  S.settings = normalizeModeSettings({ ...DEFAULT_SETTINGS, ...(settings || {}) });
   S.loaded = true;
   return S;
 }
@@ -71,6 +91,22 @@ export async function saveSettings(patch) {
   S.settings = { ...S.settings, ...patch };
   await db.setMeta('settings', S.settings);
   emit();
+}
+
+// ---- 高频写入（学习游标）用防抖，避免每答一题写一次库 ----
+let settingsTimer = null;
+function scheduleSettingsSave() {
+  if (settingsTimer) clearTimeout(settingsTimer);
+  settingsTimer = setTimeout(() => {
+    settingsTimer = null;
+    db.setMeta('settings', S.settings).catch(() => {});
+  }, 800);
+}
+
+/** 页面隐藏/关闭前强制把设置写盘 */
+export function flushSettings() {
+  if (settingsTimer) { clearTimeout(settingsTimer); settingsTimer = null; }
+  return db.setMeta('settings', S.settings).catch(() => {});
 }
 
 // ------------------------------------------------------------
@@ -359,40 +395,79 @@ export function freshByUnits(n = 1) {
   return out;
 }
 
-export function buildStudyQueue(mode, now = Date.now()) {
-  const s = S.settings;
-  const unit = s.unit;
-  let pool = S.words;
-  if (mode === 'unit' && unit !== 'all') pool = pool.filter((w) => w.unit === unit);
+export function orderWords(list, order = 'alpha') {
+  if (order === 'random') return shuffleArr(list);
+  return sortAlpha(list, order === 'alphaDesc' ? 'alphaDesc' : 'alpha');
+}
 
+export function cursorKey(mode, order) {
+  return mode + ':' + order;
+}
+
+/** 从游标之后开始（游标是"最后答过的那题的 seq"） */
+function applyCursor(list, key) {
+  const cur = S.settings.cursors && S.settings.cursors[key];
+  if (!cur) return list;
+  const idx = list.findIndex((w) => (w.seq || 0) === cur);
+  if (idx < 0) return list;
+  return list.slice(idx + 1);
+}
+
+/** 记录进度（内存立即生效，落盘防抖 800ms） */
+export function updateCursor(key, seq) {
+  if (!key || !seq) return;
+  S.settings = { ...S.settings, cursors: { ...(S.settings.cursors || {}), [key]: seq } };
+  scheduleSettingsSave();
+}
+
+/** 一轮背完：清掉这个排序的游标，下一轮从头 */
+export function clearCursor(key) {
+  if (!key || !S.settings.cursors || !(key in S.settings.cursors)) return;
+  const cursors = { ...S.settings.cursors };
+  delete cursors[key];
+  S.settings = { ...S.settings, cursors };
+  scheduleSettingsSave();
+}
+
+export function buildStudyQueue(mode = S.settings.mode, now = Date.now(), opts = {}) {
+  const s = S.settings;
+  const order = opts.order || s.order;
+  const round = !!opts.round;      // 轮回：全部单词、从第 1 个开始、不读写游标
+  const unit = s.unit;
+
+  // 单元模式：内容和顺序都固定
+  if (mode === 'unit') {
+    const pool = unit === 'all' ? S.words : S.words.filter((w) => w.unit === unit);
+    return pool.slice().sort((a, b) => (a.seq || 0) - (b.seq || 0));
+  }
+  // 错词
+  if (mode === 'wrong') {
+    return S.words
+      .filter((w) => w.wrong > 0)
+      .sort((a, b) => b.wrong - a.wrong || a.seq - b.seq);
+  }
+  // 今日任务：到期复习 + 新词（新词按所选排序、各自记进度）
   if (mode === 'daily') {
-    const due = pool
+    const due = S.words
       .filter((w) => w.lastAt > 0 && w.due <= now)
       .sort((a, b) => a.due - b.due)
       .slice(0, s.dailyReview);
-    const fresh = s.goalMode === 'units'
+    if (round) {
+      // 轮回按全部词重背（不重复混入到期词）
+      return orderWords(S.words, order);
+    }
+    let freshBase = s.goalMode === 'units'
       ? freshByUnits(s.unitsPerDay)
-      : pool.filter((w) => !w.lastAt).sort((a, b) => (a.seq || 0) - (b.seq || 0))
-        .slice(0, Math.max(0, s.dailyNew - counts(now).todayNew));
-    return [...due, ...fresh];
+      : S.words.filter((w) => !w.lastAt);
+    let fresh = orderWords(freshBase, order);
+    if (order !== 'random') fresh = applyCursor(fresh, cursorKey('daily', order));
+    const budget = Math.max(0, s.dailyNew - counts(now).todayNew);
+    return [...due, ...fresh.slice(0, budget)];
   }
-  if (mode === 'seq') {
-    return sortAlpha(pool.filter((w) => w.status !== 'mastered'), s.order);
-  }
-  if (mode === 'desc') {
-    return sortAlpha(pool.filter((w) => w.status !== 'mastered'), 'alphaDesc');
-  }
-  if (mode === 'shuffle') {
-    return shuffleArr(pool.filter((w) => w.status !== 'mastered'));
-  }
-  if (mode === 'unit') {
-    // 单元内固定按 seq，不受排序设置影响
-    return pool.slice().sort((a, b) => (a.seq || 0) - (b.seq || 0));
-  }
-  // wrong
-  return pool
-    .filter((w) => w.wrong > 0)
-    .sort((a, b) => b.wrong - a.wrong || a.seq - b.seq);
+  // 全部（未掌握）：按所选排序、各自记进度
+  let list = orderWords(round ? S.words : S.words.filter((w) => w.status !== 'mastered'), order);
+  if (!round && order !== 'random') list = applyCursor(list, cursorKey('all', order));
+  return list;
 }
 
 /** 每轮结束后：单元模式下把 unitCursor 推进到下一个还有新词的单元 */
@@ -411,6 +486,102 @@ export async function advanceUnitCursor() {
     }
     await saveSettings({ unitCursor: '' });
   }
+}
+
+// ------------------------------------------------------------
+// 打卡
+// ------------------------------------------------------------
+export function isCheckedInToday(now = Date.now()) {
+  return (S.settings.checkins || []).some((c) => c.date === dayKey(now));
+}
+
+/** 打卡：记录今天 + 快照"昨天"的新词/复习/合计。一天只记一次。 */
+export function checkinToday(now = Date.now()) {
+  const today = dayKey(now);
+  const exist = (S.settings.checkins || []).find((c) => c.date === today);
+  if (exist) return { ok: false, reason: 'already', rec: exist };
+
+  const prevDate = dayKey(now - DAY);
+  let prevTotal = 0;
+  for (const log of S.logs) if (dayKey(log.ts) === prevDate) prevTotal += 1;
+  let prevNew = 0;
+  for (const ts of firstSeenMap().values()) if (dayKey(ts) === prevDate) prevNew += 1;
+
+  const rec = {
+    date: today,
+    at: now,
+    prevDate,
+    prevNew,
+    prevReview: Math.max(0, prevTotal - prevNew),
+    prevTotal,
+  };
+  S.settings = { ...S.settings, checkins: [...(S.settings.checkins || []), rec] };
+  scheduleSettingsSave();
+  return { ok: true, rec };
+}
+
+/** 连续打卡天数（今天没打就从昨天算） */
+export function checkinStreak(now = Date.now()) {
+  const days = new Set((S.settings.checkins || []).map((c) => c.date));
+  if (!days.size) return 0;
+  let cursor = startOfDay(now);
+  if (!days.has(dayKey(cursor))) cursor -= DAY;
+  let n = 0;
+  while (days.has(dayKey(cursor))) { n += 1; cursor -= DAY; }
+  return n;
+}
+
+export function lastCheckin() {
+  const list = S.settings.checkins || [];
+  return list.length ? list[list.length - 1] : null;
+}
+
+// ------------------------------------------------------------
+// 轮回结算
+// ------------------------------------------------------------
+/** 一轮结束：记一条结算，轮次 +1，并清掉该排序的进度游标 */
+export function settleRound({ mode, order, total, tally, durationMin }) {
+  const rec = {
+    id: 'r_' + Date.now(),
+    date: dayKey(),
+    at: Date.now(),
+    mode,
+    order,
+    total,
+    tally: { ...tally },
+    durationMin,
+  };
+  const rounds = [rec, ...(S.settings.rounds || [])].slice(0, 100);
+  const roundCount = { ...(S.settings.roundCount || {}) };
+  roundCount[order] = (roundCount[order] || 0) + 1;
+  S.settings = { ...S.settings, rounds, roundCount };
+  scheduleSettingsSave();
+  clearCursor(cursorKey(mode, order));
+  return rec;
+}
+
+export function roundNumber(order = S.settings.order) {
+  return (S.settings.roundCount && S.settings.roundCount[order]) || 0;
+}
+
+export function lastRound() {
+  const list = S.settings.rounds || [];
+  return list.length ? list[0] : null;
+}
+
+// ------------------------------------------------------------
+// 导入查重：已存在的单词一律拒绝导入
+// ------------------------------------------------------------
+export function findDuplicates(items) {
+  const have = new Set(S.words.map((w) => String(w.term || '').toLowerCase()));
+  const duplicates = [];
+  const fresh = [];
+  for (const it of items) {
+    const k = String(it.term || '').trim().toLowerCase();
+    if (!k) continue;
+    if (have.has(k)) duplicates.push(it); else fresh.push(it);
+  }
+  return { duplicates, fresh };
 }
 
 // ------------------------------------------------------------

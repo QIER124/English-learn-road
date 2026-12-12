@@ -25,7 +25,7 @@
   --danger-soft: #fbe7e4;
   --shadow: 0 1px 2px rgba(16, 32, 51, .05), 0 8px 24px -12px rgba(16, 32, 51, .18);
   --radius: 18px;
-  --nav-h: 64px;
+  --nav-h: 62px;
   --safe-b: env(safe-area-inset-bottom, 0px);
   --font: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB",
           "Microsoft YaHei", "Segoe UI", Roboto, sans-serif;
@@ -143,7 +143,7 @@ main {
   width: min(440px, calc(100% - 24px));
   height: var(--nav-h);
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
+  grid-template-columns: repeat(5, 1fr);
   background: color-mix(in srgb, var(--surface) 92%, transparent);
   backdrop-filter: blur(16px);
   -webkit-backdrop-filter: blur(16px);
@@ -156,10 +156,10 @@ main {
 .tab {
   border: 0; background: none; border-radius: 16px;
   display: flex; flex-direction: column; align-items: center; justify-content: center;
-  gap: 2px; color: var(--text-faint); font-size: 11px; cursor: pointer;
+  gap: 2px; color: var(--text-faint); font-size: 10.5px; cursor: pointer;
   transition: color .15s, background .15s;
 }
-.tab svg { width: 22px; height: 22px; stroke-width: 1.7; }
+.tab svg { width: 20px; height: 20px; stroke-width: 1.7; }
 .tab[aria-current="page"] { color: var(--accent); background: var(--accent-soft); font-weight: 600; }
 
 /* ---------- 通用组件 ---------- */
@@ -457,3 +457,8 @@ button, .btn, .tab, .grade, .seg button { touch-action: manipulation; }
 @media (prefers-reduced-motion: reduce) {
   * { animation: none !important; transition: none !important; }
 }
+
+/* ---------- 打卡点阵（v1.2） ---------- */
+.checkin-dots { display: flex; gap: 5px; margin-top: 10px; flex-wrap: wrap; }
+.checkin-dots .dot { width: 16px; height: 16px; border-radius: 5px; background: var(--bg-soft); border: 1px solid var(--line); }
+.checkin-dots .dot.on { background: var(--ok); border-color: var(--ok); }

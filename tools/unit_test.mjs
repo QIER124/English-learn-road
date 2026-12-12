@@ -144,4 +144,95 @@ ok('复习提醒分桶', () => {
   assert.equal(b.tomorrow, 1);
 });
 
+// ---------- 进度记忆 / 排序 / 今日任务 ----------
+import {
+  updateCursor, clearCursor, cursorKey, findDuplicates, checkinToday, checkinStreak, settleRound,
+} from '../assets/core/store.js';
+
+function mkWords(terms, unit = 'Unit 01') {
+  return terms.map((t, i) => makeWord({ term: t, meaning: 'm-' + t, unit }, i + 1));
+}
+
+ok('顺序模式：从游标之后继续', () => {
+  const words = mkWords(['apple', 'banana', 'cherry', 'date', 'elder']);
+  resetState(words, { mode: 'all', order: 'alpha' });
+  S.settings.cursors = { 'all:alpha': 3 }; // cherry 的 seq
+  const q = buildStudyQueue('all');
+  assert.deepEqual(q.map((w) => w.term), ['date', 'elder']);
+});
+
+ok('倒序模式：自己的游标与顺序互不影响', () => {
+  const words = mkWords(['apple', 'banana', 'cherry', 'date', 'elder']);
+  resetState(words, { mode: 'all', order: 'alphaDesc' });
+  S.settings.cursors = { 'all:alpha': 3, 'all:alphaDesc': 4 };
+  const qDesc = buildStudyQueue('all');
+  assert.deepEqual(qDesc.map((w) => w.term), ['cherry', 'banana', 'apple']);
+  S.settings.order = 'alpha';
+  const qAsc = buildStudyQueue('all');
+  assert.deepEqual(qAsc.map((w) => w.term), ['date', 'elder']);
+});
+
+ok('乱序：不读也不写游标', () => {
+  const words = mkWords(['apple', 'banana', 'cherry']);
+  resetState(words, { mode: 'all', order: 'random' });
+  S.settings.cursors = { 'all:alpha': 2 };
+  const q = buildStudyQueue('all');
+  assert.equal(q.length, 3);
+});
+
+ok('今日任务：新词按所选排序', () => {
+  const words = mkWords(['apple', 'banana', 'cherry']);
+  resetState(words, { mode: 'daily', order: 'alphaDesc', dailyNew: 3, goalMode: 'words' });
+  const q = buildStudyQueue('daily');
+  assert.deepEqual(q.map((w) => w.term), ['cherry', 'banana', 'apple']);
+});
+
+ok('游标写入/清理', () => {
+  resetState(mkWords(['a', 'b']), {});
+  updateCursor('all:alpha', 2);
+  assert.equal(S.settings.cursors['all:alpha'], 2);
+  clearCursor('all:alpha');
+  assert.equal(S.settings.cursors['all:alpha'], undefined);
+});
+
+// ---------- 导入查重 ----------
+ok('查重：已存在的单词进 duplicates', () => {
+  resetState(mkWords(['apple', 'banana']), {});
+  const { duplicates, fresh } = findDuplicates([{ term: 'Apple', meaning: 'x' }, { term: 'cherry', meaning: 'y' }]);
+  assert.equal(duplicates.length, 1);
+  assert.equal(fresh.length, 1);
+  assert.equal(fresh[0].term, 'cherry');
+});
+
+// ---------- 打卡 ----------
+ok('打卡：一天一次 + 前一天快照', () => {
+  const words = mkWords(['a', 'b']);
+  resetState(words, {});
+  const yesterday = Date.now() - DAY;
+  S.logs = [
+    { wordId: words[0].id, grade: 'good', ts: yesterday },
+    { wordId: words[1].id, grade: 'again', ts: yesterday + 1000 },
+    { wordId: words[0].id, grade: 'good', ts: yesterday + 2000 },
+  ];
+  const r1 = checkinToday();
+  assert.equal(r1.ok, true);
+  assert.equal(r1.rec.prevTotal, 3);
+  assert.equal(r1.rec.prevNew, 2);
+  assert.equal(r1.rec.prevReview, 1);
+  const r2 = checkinToday();
+  assert.equal(r2.ok, false);
+  assert.equal(checkinStreak(), 1);
+});
+
+// ---------- 轮回结算 ----------
+ok('结算：轮次 +1 且清掉游标', () => {
+  resetState(mkWords(['a', 'b']), { order: 'alpha' });
+  updateCursor('all:alpha', 2);
+  const rec = settleRound({ mode: 'all', order: 'alpha', total: 2, tally: { again: 0, hard: 0, good: 2, easy: 0 }, durationMin: 3 });
+  assert.equal(rec.total, 2);
+  assert.equal(S.settings.roundCount.alpha, 1);
+  assert.equal(S.settings.cursors['all:alpha'], undefined);
+  assert.equal(S.settings.rounds[0].durationMin, 3);
+});
+
 console.log(`\nRESULT passed=${passed}`);

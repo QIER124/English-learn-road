@@ -8,7 +8,7 @@ import { rerender } from '../core/state.js';
 import { backupJSON, download, stamp } from '../core/io.js';
 import { loadBank } from '../core/bank.js';
 
-const VERSION = '1.1.0';
+const VERSION = '1.2.0';
 
 function section(title, ...children) {
   return el('div', {},
@@ -192,6 +192,8 @@ export function render(root) {
         saveSettings({ notifyEnabled: v });
       })),
     row('提醒时间', '当天超过这个时间还没学，就提醒一次', notifyTime),
+    row('自动打卡', '当天第一次答题成功时自动打卡（记录前一天背了多少）',
+      toggle(s.autoCheckin, (v) => saveSettings({ autoCheckin: v }))),
   ));
 
   root.appendChild(el('h2', { class: 'section', text: '数据' }), dataCard, fileInput);
