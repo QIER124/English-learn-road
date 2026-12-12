@@ -8,7 +8,7 @@ import { rerender } from '../core/state.js';
 import { backupJSON, download, stamp } from '../core/io.js';
 import { loadBank } from '../core/bank.js';
 
-const VERSION = '1.0.0';
+const VERSION = '1.1.0';
 
 function section(title, ...children) {
   return el('div', {},
@@ -50,17 +50,41 @@ export function render(root) {
   const s = S.settings;
 
   // ---------- 学习 ----------
-  root.appendChild(section('学习',
-    row('每日新词上限', '每天最多学几个新词，学完就只复习', numberBox(s.dailyNew, {
-      min: 0, max: 200, step: 5,
-      onChange: (v) => { saveSettings({ dailyNew: v }); toast(`每天新词 ${v} 个`); },
-    })),
+  const goalSeg = el('div', { class: 'seg' });
+  for (const g of [{ id: 'words', label: '按单词数' }, { id: 'units', label: '按单元数' }]) {
+    goalSeg.appendChild(el('button', {
+      type: 'button', 'aria-pressed': String(s.goalMode === g.id),
+      onclick: () => { saveSettings({ goalMode: g.id }); toast(g.id === 'words' ? '每天按单词数安排' : '每天按单元数安排'); rerender(); },
+    }, g.label));
+  }
+
+  const goalRows = [
+    el('div', { style: { padding: '4px 0 8px' } }, goalSeg),
+    s.goalMode === 'units'
+      ? row('每天学几个单元', '从上次学到的单元往后排，每个单元的新词一次学完', numberBox(s.unitsPerDay, {
+          min: 1, max: 10, step: 1,
+          onChange: (v) => { saveSettings({ unitsPerDay: v, unitCursor: '' }); toast(`每天 ${v} 个单元`); },
+        }))
+      : row('每日新词上限', '每天最多学几个新词，学完就只复习', numberBox(s.dailyNew, {
+          min: 0, max: 200, step: 5,
+          onChange: (v) => { saveSettings({ dailyNew: v }); toast(`每天新词 ${v} 个`); },
+        })),
     row('每日复习上限', '防止某天积压太多复习，一次刷不完', numberBox(s.dailyReview, {
       min: 10, max: 999, step: 10,
       onChange: (v) => { saveSettings({ dailyReview: v }); toast(`每天复习上限 ${v}`); },
     })),
     row('自动发音', '卡片出现时朗读单词（需要系统语音）', toggle(s.autoSpeak, (v) => saveSettings({ autoSpeak: v }))),
+    row('朗读语速', '发音按钮与自动发音都按这个速度', (() => {
+      const sel = el('select', { class: 'input', style: { width: '88px', padding: '8px 6px' }, onchange: (e) => saveSettings({ speechRate: Number(e.target.value) }) });
+      for (const r of [0.8, 1.0, 1.2]) sel.appendChild(el('option', { value: r, selected: Number(s.speechRate) === r }, r + '×'));
+      return sel;
+    })()),
     row('显示音标', '关掉后卡片更安静，只看单词', toggle(s.showPhonetic, (v) => saveSettings({ showPhonetic: v }))),
+  ];
+
+  root.appendChild(section('学习',
+    row('每日目标', s.goalMode === 'units' ? '按单元：每天学完指定数量的单元' : '按单词：每天学指定数量的新词', el('span', { class: 'chip', text: s.goalMode === 'units' ? `每天 ${s.unitsPerDay} 单元` : `每天 ${s.dailyNew} 词` })),
+    ...goalRows,
   ));
 
   // ---------- 外观 ----------
@@ -150,6 +174,26 @@ export function render(root) {
       rerender();
     }, true),
   );
+  // ---------- 提醒 ----------
+  const notifyTime = el('input', {
+    class: 'input', type: 'time', value: s.notifyAt || '20:30',
+    style: { width: '110px', padding: '8px 6px' },
+    onchange: (e) => { saveSettings({ notifyAt: e.target.value }); toast('提醒时间已更新'); },
+  });
+  root.appendChild(section('复习提醒',
+    row('每日提醒', '到点且当天还没学时弹一条通知；App 完全关闭时不会响（静态站没有服务器推送）',
+      toggle(s.notifyEnabled, async (v) => {
+        if (v && 'Notification' in window && Notification.permission === 'default') {
+          try { await Notification.requestPermission(); } catch (e) { /* ignore */ }
+        }
+        if (v && 'Notification' in window && Notification.permission === 'denied') {
+          toast('浏览器禁止了通知，可改成页内提醒', 3000);
+        }
+        saveSettings({ notifyEnabled: v });
+      })),
+    row('提醒时间', '当天超过这个时间还没学，就提醒一次', notifyTime),
+  ));
+
   root.appendChild(el('h2', { class: 'section', text: '数据' }), dataCard, fileInput);
 
   // ---------- 关于 ----------

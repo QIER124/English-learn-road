@@ -8,19 +8,30 @@ import * as db from './db.js';
 import { applyGrade, makeWord, statusOf, startOfDay, dayKey, DAY } from './srs.js';
 
 export const DEFAULT_SETTINGS = {
-  dailyNew: 20,       // 每天新词上限
-  dailyReview: 300,   // 每天复习上限（防止爆量）
-  mode: 'daily',      // 上次使用的学习模式
+  dailyNew: 20,        // 按单词模式：每天新词上限
+  dailyReview: 300,    // 每天复习上限（防止爆量）
+  goalMode: 'words',   // words | units
+  unitsPerDay: 1,      // 按单元模式：每天学几个单元
+  unitCursor: '',      // 按单元模式：当前推进到的单元
+  order: 'alpha',      // 顺序模式的排序：alpha | alphaDesc
+  mode: 'daily',       // 上次使用的学习模式
   unit: 'all',
-  autoSpeak: false,   // 出现新卡时自动发音
-  theme: 'auto',      // auto | light | dark
+  autoSpeak: false,    // 出现新卡时自动发音
+  speechRate: 1.0,     // 朗读语速
+  theme: 'auto',       // auto | light | dark
   showPhonetic: true,
+  notifyEnabled: false,
+  notifyAt: '20:30',
+  lastNotifiedDay: '',
+  unitGrouping: 1,     // 词库单元分组版本（2 = 30 单元版），用于触发迁移
 };
 
 export const S = {
   words: [],
   byId: new Map(),
   logs: [],
+  sentences: [],
+  articles: [],
   settings: { ...DEFAULT_SETTINGS },
   units: [],
   loaded: false,
@@ -32,14 +43,18 @@ export function emit() { for (const fn of listeners) fn(); }
 
 /** 启动时读取全部数据 */
 export async function init() {
-  const [words, logs, settings] = await Promise.all([
+  const [words, logs, sentences, articles, settings] = await Promise.all([
     db.allWords(),
     db.allLogs(),
+    db.allSentences(),
+    db.allArticles(),
     db.getMeta('settings', null),
   ]);
   S.words = (words || []).sort((a, b) => (a.seq || 0) - (b.seq || 0));
   rebuildIndex();
   S.logs = (logs || []).sort((a, b) => a.ts - b.ts);
+  S.sentences = (sentences || []).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+  S.articles = (articles || []).sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
   S.settings = { ...DEFAULT_SETTINGS, ...(settings || {}) };
   S.loaded = true;
   return S;
@@ -99,11 +114,16 @@ export async function removeWord(id) {
 }
 
 // ------------------------------------------------------------
-// 一次作答：更新 SRS 参数 + 记一条日志
+// 一次作答
 // ------------------------------------------------------------
-export async function answer(wordId, grade, mode = 'study') {
+/**
+ * 同步版本：立刻把新状态写进内存（界面可以马上翻到下一张），
+ * 落盘在后台进行。返回 { word, persist }，persist 失败时可回滚。
+ */
+export function answerNow(wordId, grade, mode = 'study') {
   const w = S.byId.get(wordId);
   if (!w) return null;
+  const before = { ...w };
   const next = applyGrade(w, grade);
   Object.assign(w, next);
   const log = {
@@ -114,8 +134,20 @@ export async function answer(wordId, grade, mode = 'study') {
     interval: next.interval,
   };
   S.logs.push(log);
-  await Promise.all([db.saveWord(next), db.addLog(log)]);
-  return next;
+  const persist = Promise.all([db.saveWord(next), db.addLog(log)]).catch((err) => {
+    Object.assign(w, before);
+    S.logs.pop();
+    throw err;
+  });
+  return { word: w, before, persist };
+}
+
+/** 兼容旧调用：等待落盘完成后再返回 */
+export async function answer(wordId, grade, mode = 'study') {
+  const r = answerNow(wordId, grade, mode);
+  if (!r) return null;
+  await r.persist;
+  return r.word;
 }
 
 // ------------------------------------------------------------
@@ -174,6 +206,216 @@ export async function importWords(items, mode = 'merge') {
   return result;
 }
 
+// ------------------------------------------------------------
+// 好句（收集的句子）
+// ------------------------------------------------------------
+function makeSentence(input, now = Date.now()) {
+  return {
+    id: input.id || (crypto.randomUUID ? crypto.randomUUID() : `s_${now}_${Math.random().toString(36).slice(2)}`),
+    en: String(input.en || '').trim(),
+    zh: String(input.zh || '').trim(),
+    tags: Array.isArray(input.tags) ? input.tags.filter(Boolean) : [],
+    source: String(input.source || '').trim(),
+    createdAt: now,
+  };
+}
+
+export async function addSentence(input) {
+  const s = makeSentence(input);
+  if (!s.en) throw new Error('句子不能为空');
+  S.sentences.unshift(s);
+  await db.saveSentence(s);
+  emit();
+  return s;
+}
+
+export async function updateSentence(id, patch) {
+  const old = S.sentences.find((x) => x.id === id);
+  if (!old) return null;
+  Object.assign(old, patch, { updatedAt: Date.now() });
+  await db.saveSentence(old);
+  emit();
+  return old;
+}
+
+export async function removeSentence(id) {
+  S.sentences = S.sentences.filter((x) => x.id !== id);
+  await db.removeSentence(id);
+  emit();
+}
+
+/** 批量导入句子：按 en 去重，返回 {added, skipped} */
+export async function importSentences(items) {
+  const now = Date.now();
+  const seen = new Set(S.sentences.map((x) => x.en.toLowerCase()));
+  const fresh = [];
+  let skipped = 0;
+  for (const it of items) {
+    const en = String(it.en || '').trim();
+    if (!en) { skipped += 1; continue; }
+    if (seen.has(en.toLowerCase())) { skipped += 1; continue; }
+    seen.add(en.toLowerCase());
+    const s = makeSentence({ ...it, en }, now);
+    S.sentences.unshift(s);
+    fresh.push(s);
+  }
+  if (fresh.length) await db.saveSentences(fresh);
+  emit();
+  return { added: fresh.length, skipped };
+}
+
+// ------------------------------------------------------------
+// 自己导入的文章
+// ------------------------------------------------------------
+export async function addArticle(input) {
+  const now = Date.now();
+  const a = {
+    id: input.id || (crypto.randomUUID ? crypto.randomUUID() : `a_${now}_${Math.random().toString(36).slice(2)}`),
+    unit: String(input.unit || '').trim(),
+    title: String(input.title || '').trim() || '未命名文章',
+    titleZh: String(input.titleZh || '').trim(),
+    text: String(input.text || '').trim(),
+    textZh: String(input.textZh || '').trim(),
+    source: 'user',
+    createdAt: now,
+  };
+  if (!a.text) throw new Error('英文正文不能为空');
+  S.articles.push(a);
+  await db.saveArticle(a);
+  emit();
+  return a;
+}
+
+export async function removeArticle(id) {
+  S.articles = S.articles.filter((x) => x.id !== id);
+  await db.removeArticle(id);
+  emit();
+}
+
+// ------------------------------------------------------------
+// 单元分组迁移（89 单元 → 30 单元）
+// ------------------------------------------------------------
+/**
+ * @param {Map<string,string>} termToUnit 小写单词 -> 新单元
+ * @param {number} grouping 新分组版本号
+ * @returns {Promise<{changed:number, grouping:number}>}
+ */
+export async function migrateUnitGrouping(termToUnit, grouping) {
+  const updates = [];
+  for (const w of S.words) {
+    const u = termToUnit.get(String(w.term || '').toLowerCase());
+    if (u && u !== w.unit) { w.unit = u; updates.push(w); }
+  }
+  if (updates.length) await db.saveWords(updates);
+  rebuildIndex();
+  // 旧单元名（如 Unit 45 / Unit 89）在新分组里不存在了，重置掉，免得学习页显示空单元
+  const patch = { unitGrouping: grouping, unitCursor: '' };
+  if (S.settings.unit !== 'all' && !S.units.includes(S.settings.unit)) patch.unit = 'all';
+  await saveSettings(patch);
+  return { changed: updates.length, grouping };
+}
+
+// ------------------------------------------------------------
+// 学习队列
+// ------------------------------------------------------------
+export function shuffleArr(arr) {
+  const a = arr.slice();
+  for (let i = a.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [a[i], a[j]] = [a[j], a[i]];
+  }
+  return a;
+}
+
+/** 字母序：A→Z / Z→A，同首字母按 seq 保持稳定 */
+export function sortAlpha(words, dir = 'alpha') {
+  const sign = dir === 'alphaDesc' ? -1 : 1;
+  return words.slice().sort((a, b) => {
+    const c = String(a.term).localeCompare(String(b.term), 'en', { sensitivity: 'base' });
+    if (c !== 0) return c * sign;
+    return (a.seq || 0) - (b.seq || 0);
+  });
+}
+
+function unitHasNewWords(unit) {
+  return S.words.some((w) => w.unit === unit && !w.lastAt);
+}
+
+/** 从 unitCursor 开始，取 n 个单元里所有"没学过的词" */
+export function freshByUnits(n = 1) {
+  const units = S.units;
+  if (!units.length) return [];
+  let start = units.indexOf(S.settings.unitCursor);
+  if (start < 0) start = 0;
+  const out = [];
+  let counted = 0;
+  for (let i = start; i < units.length && counted < n; i += 1) {
+    const u = units[i];
+    const fresh = S.words.filter((w) => w.unit === u && !w.lastAt);
+    if (!fresh.length) continue;
+    out.push(...fresh);
+    counted += 1;
+  }
+  return out;
+}
+
+export function buildStudyQueue(mode, now = Date.now()) {
+  const s = S.settings;
+  const unit = s.unit;
+  let pool = S.words;
+  if (mode === 'unit' && unit !== 'all') pool = pool.filter((w) => w.unit === unit);
+
+  if (mode === 'daily') {
+    const due = pool
+      .filter((w) => w.lastAt > 0 && w.due <= now)
+      .sort((a, b) => a.due - b.due)
+      .slice(0, s.dailyReview);
+    const fresh = s.goalMode === 'units'
+      ? freshByUnits(s.unitsPerDay)
+      : pool.filter((w) => !w.lastAt).sort((a, b) => (a.seq || 0) - (b.seq || 0))
+        .slice(0, Math.max(0, s.dailyNew - counts(now).todayNew));
+    return [...due, ...fresh];
+  }
+  if (mode === 'seq') {
+    return sortAlpha(pool.filter((w) => w.status !== 'mastered'), s.order);
+  }
+  if (mode === 'desc') {
+    return sortAlpha(pool.filter((w) => w.status !== 'mastered'), 'alphaDesc');
+  }
+  if (mode === 'shuffle') {
+    return shuffleArr(pool.filter((w) => w.status !== 'mastered'));
+  }
+  if (mode === 'unit') {
+    // 单元内固定按 seq，不受排序设置影响
+    return pool.slice().sort((a, b) => (a.seq || 0) - (b.seq || 0));
+  }
+  // wrong
+  return pool
+    .filter((w) => w.wrong > 0)
+    .sort((a, b) => b.wrong - a.wrong || a.seq - b.seq);
+}
+
+/** 每轮结束后：单元模式下把 unitCursor 推进到下一个还有新词的单元 */
+export async function advanceUnitCursor() {
+  if (S.settings.goalMode !== 'units') return;
+  const units = S.units;
+  let idx = units.indexOf(S.settings.unitCursor);
+  if (idx < 0) idx = 0;
+  // 当前单元已经没有新词了，就往后找
+  if (!unitHasNewWords(units[idx])) {
+    for (let i = idx + 1; i < units.length; i += 1) {
+      if (unitHasNewWords(units[i])) {
+        await saveSettings({ unitCursor: units[i] });
+        return;
+      }
+    }
+    await saveSettings({ unitCursor: '' });
+  }
+}
+
+// ------------------------------------------------------------
+// 重置 / 清空 / 恢复
+// ------------------------------------------------------------
 export async function resetProgress() {
   const now = Date.now();
   const list = S.words.map((w) => {
@@ -195,11 +437,13 @@ export async function clearEverything() {
   S.byId.clear();
   S.units = [];
   S.logs = [];
+  S.sentences = [];
+  S.articles = [];
   await db.wipeAll();
   emit();
 }
 
-/** 从备份文件恢复（单词 + 进度 + 日志） */
+/** 从备份文件恢复（单词 + 进度 + 日志 + 好句 + 文章） */
 export async function restoreBackup(data) {
   const rawWords = Array.isArray(data.words) ? data.words : [];
   if (!rawWords.length) throw new Error('备份里没有单词');
@@ -208,19 +452,27 @@ export async function restoreBackup(data) {
     .filter((w) => w && w.term && w.meaning)
     .map((w, i) => ({ ...makeWord(w, w.seq || i + 1, now), ...w }));
   const logs = (Array.isArray(data.logs) ? data.logs : []).filter((l) => l && l.wordId && l.ts);
+  const sentences = (Array.isArray(data.sentences) ? data.sentences : []).filter((x) => x && x.en);
+  const articles = (Array.isArray(data.articles) ? data.articles : []).filter((x) => x && x.text);
 
   S.words = words.sort((a, b) => (a.seq || 0) - (b.seq || 0));
   rebuildIndex();
   S.logs = logs.sort((a, b) => a.ts - b.ts);
+  S.sentences = sentences;
+  S.articles = articles;
   if (data.settings) S.settings = { ...DEFAULT_SETTINGS, ...data.settings };
 
   await db.clearWords();
   await db.clearLogs();
+  await db.clearSentences();
+  await db.clearArticles();
   await db.saveWords(S.words);
   await db.saveLogs(S.logs);
+  if (S.sentences.length) await db.saveSentences(S.sentences);
+  for (const a of S.articles) await db.saveArticle(a);
   await db.setMeta('settings', S.settings);
   emit();
-  return { words: S.words.length, logs: S.logs.length };
+  return { words: S.words.length, logs: S.logs.length, sentences: S.sentences.length, articles: S.articles.length };
 }
 
 // ------------------------------------------------------------
@@ -319,4 +571,49 @@ export function todayQueueSize(now = Date.now()) {
   const c = counts(now);
   const newLeft = Math.max(0, S.settings.dailyNew - c.todayNew);
   return { due: c.due, newLeft };
+}
+
+// ------------------------------------------------------------
+// 艾宾浩斯提醒：把到期词按"什么时候到期"分桶
+// ------------------------------------------------------------
+export function reviewBuckets(now = Date.now()) {
+  const MIN5 = 5 * 60000;
+  const todayEnd = startOfDay(now) + DAY;
+  const tomorrowEnd = todayEnd + DAY;
+  const out = { due: 0, soon: 0, laterToday: 0, tomorrow: 0, thisWeek: 0 };
+  for (const w of S.words) {
+    if (!w.lastAt || !w.due) continue;
+    const d = w.due;
+    if (d <= now) out.due += 1;
+    else if (d <= now + MIN5) out.soon += 1;
+    else if (d < todayEnd) out.laterToday += 1;
+    else if (d < tomorrowEnd) out.tomorrow += 1;
+    else if (d < todayEnd + 7 * DAY) out.thisWeek += 1;
+  }
+  return out;
+}
+
+/** 今日目标完成度（按单词 / 按单元两种口径） */
+export function todayGoal(now = Date.now()) {
+  const s = S.settings;
+  const ts = todayStats(now);
+  const c = counts(now);
+  if (s.goalMode === 'units') {
+    // 单元口径：今天学过的单元数（按日志里出现过的单元去重）
+    const today = dayKey(now);
+    const units = new Set();
+    for (const l of S.logs) {
+      if (dayKey(l.ts) !== today) continue;
+      const w = S.byId.get(l.wordId);
+      if (w && w.unit) units.add(w.unit);
+    }
+    return { mode: 'units', done: units.size, target: s.unitsPerDay, label: `今日 ${units.size}/${s.unitsPerDay} 单元` };
+  }
+  return {
+    mode: 'words',
+    done: Math.min(ts.newWords, s.dailyNew),
+    target: s.dailyNew,
+    updated: ts.newWords,
+    label: `今日 ${Math.min(ts.newWords, s.dailyNew)}/${s.dailyNew} 词`,
+  };
 }

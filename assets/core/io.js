@@ -191,11 +191,13 @@ export function wordsToCSV(words) {
 export function backupJSON() {
   return JSON.stringify({
     app: 'citu',
-    version: 1,
+    version: 2,
     exportedAt: new Date().toISOString(),
     settings: S.settings,
     words: S.words,
     logs: S.logs,
+    sentences: S.sentences,
+    articles: S.articles,
   }, null, 1);
 }
 
@@ -216,3 +218,49 @@ export function stamp() {
   const p = (n) => String(n).padStart(2, '0');
   return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}`;
 }
+
+// ---------- 粘贴文本：单词 ----------
+// 格式：一行一个词，| 或 Tab 分隔；# 开头是注释；空行忽略
+//   单词 | [音标] | [词性] | 释义 | [单元]
+//   最少两列（单词 + 释义）
+export function parsePasteWords(text) {
+  const rows = String(text || '').split(/\r?\n/);
+  const items = [];
+  for (const raw of rows) {
+    const line = raw.trim();
+    if (!line || line.startsWith('#')) continue;
+    const parts = line.includes('|')
+      ? line.split('|').map((s) => s.trim())
+      : line.split(/\t/).map((s) => s.trim());
+    if (parts.length < 2) continue;
+    const [term, a, b, c, d] = parts;
+    if (!term) continue;
+    const item = { term };
+    if (parts.length === 2) item.meaning = a;
+    else if (parts.length === 3) { item.phonetic = a; item.meaning = b; }
+    else if (parts.length === 4) { item.phonetic = a; item.pos = b; item.meaning = c; }
+    else { item.phonetic = a; item.pos = b; item.meaning = c; item.unit = d; }
+    if (!item.meaning) continue;
+    items.push(item);
+  }
+  return items;
+}
+
+// ---------- 粘贴文本：好句 ----------
+// 格式：一行一句，英文 | 中文 | [标签,标签]
+export function parsePasteSentences(text) {
+  const out = [];
+  for (const raw of String(text || '').split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line || line.startsWith('#')) continue;
+    const parts = line.includes('|')
+      ? line.split('|').map((s) => s.trim())
+      : line.split(/\t/).map((s) => s.trim());
+    const en = parts[0];
+    if (!en) continue;
+    const tags = (parts[2] || '').split(/[,，、;；/]+/).map((s) => s.trim()).filter(Boolean);
+    out.push({ en, zh: parts[1] || '', tags });
+  }
+  return out;
+}
+

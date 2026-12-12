@@ -1,11 +1,11 @@
 // ============================================================
 // db.js —— 对 IndexedDB 的一层薄封装
 // 表：words（单词+进度） logs（作答记录） meta（设置）
-//     sentences（造句 + 收集的好句） roots（词根词缀）
+//     sentences（收集的好句） articles（自己导入的文章） roots（词根词缀）
 // ============================================================
 
 const DB_NAME = 'citu';
-const DB_VER = 2;
+const DB_VER = 3;
 
 let dbPromise = null;
 
@@ -34,6 +34,11 @@ function open() {
         const s = db.createObjectStore('sentences', { keyPath: 'id' });
         s.createIndex('createdAt', 'createdAt');
         s.createIndex('kind', 'kind');
+      }
+      if (!db.objectStoreNames.contains('articles')) {
+        const s = db.createObjectStore('articles', { keyPath: 'id' });
+        s.createIndex('unit', 'unit');
+        s.createIndex('createdAt', 'createdAt');
       }
       if (!db.objectStoreNames.contains('roots')) {
         const s = db.createObjectStore('roots', { keyPath: 'id' });
@@ -82,6 +87,7 @@ function clearStore(storeName) {
 export const allWords = () => readAll('words');
 export const allLogs = () => readAll('logs');
 export const allSentences = () => readAll('sentences');
+export const allArticles = () => readAll('articles');
 export const allRoots = () => readAll('roots');
 
 export const saveWord = (w) => write('words', (s) => s.put(w));
@@ -97,6 +103,10 @@ export const saveSentence = (x) => write('sentences', (s) => s.put(x));
 export const saveSentences = (list) => write('sentences', (s) => { for (const x of list) s.put(x); });
 export const removeSentence = (id) => write('sentences', (s) => s.delete(id));
 export const clearSentences = () => clearStore('sentences');
+
+export const saveArticle = (x) => write('articles', (s) => s.put(x));
+export const removeArticle = (id) => write('articles', (s) => s.delete(id));
+export const clearArticles = () => clearStore('articles');
 
 export const saveRoot = (x) => write('roots', (s) => s.put(x));
 export const saveRoots = (list) => write('roots', (s) => { for (const x of list) s.put(x); });
@@ -117,7 +127,7 @@ export function getMeta(k, fallback = null) {
 export const setMeta = (k, v) => write('meta', (s) => s.put({ k, v }));
 
 export async function wipeAll() {
-  await Promise.all([clearWords(), clearLogs(), clearSentences(), clearRoots()]);
+  await Promise.all([clearWords(), clearLogs(), clearSentences(), clearArticles(), clearRoots()]);
   const db = await open();
   await new Promise((resolve, reject) => {
     const tx = db.transaction('meta', 'readwrite');

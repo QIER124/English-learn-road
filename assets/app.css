@@ -259,7 +259,7 @@ html[data-theme="dark"] .toast { background: #e7eef7; color: #10202f; }
 
 .progress-line { display: flex; align-items: center; gap: 10px; font-size: 12.5px; color: var(--text-sub); }
 .progress-track { flex: 1; height: 6px; border-radius: 999px; background: var(--bg-soft); overflow: hidden; }
-.progress-track > i { display: block; height: 100%; border-radius: 999px; background: linear-gradient(90deg, #1b3a5c, #0e8a94); transition: width .35s; }
+.progress-track > i { display: block; height: 100%; border-radius: 999px; background: linear-gradient(90deg, #1b3a5c, #0e8a94); transition: width .15s; }
 
 .word-card {
   background: var(--surface);
@@ -426,6 +426,27 @@ html[data-theme="dark"] .toast { background: #e7eef7; color: #10202f; }
 
 .empty { text-align: center; padding: 34px 16px; color: var(--text-faint); font-size: 13.5px; }
 .empty .big { font-size: 30px; display: block; margin-bottom: 8px; opacity: .7; }
+
+/* ---------- 学习页补充（第二轮） ---------- */
+.study-body { display: flex; flex-direction: column; gap: 12px; }
+.speak-row { display: flex; gap: 8px; justify-content: center; }
+.article-panel { display: flex; flex-direction: column; }
+.article-text {
+  margin-top: 8px; font-size: 15px; line-height: 1.75;
+  background: var(--surface-2); border-radius: 12px; padding: 12px;
+  max-height: 300px; overflow: auto; white-space: pre-wrap;
+}
+.article-text.zh { color: var(--text-sub); font-size: 14px; }
+mark.hl { background: var(--accent-soft); color: var(--accent); border-radius: 4px; padding: 0 2px; cursor: pointer; }
+
+/* ---------- 好句页 ---------- */
+.sentence-list { display: flex; flex-direction: column; }
+.sentence-item { padding: 12px 2px; border-bottom: 1px solid var(--line); }
+.sentence-item:last-child { border-bottom: 0; }
+.sentence-item .en { font-family: var(--serif); font-size: 16px; line-height: 1.5; }
+.sentence-item .zh { color: var(--text-sub); font-size: 13.5px; margin-top: 4px; }
+
+button, .btn, .tab, .grade, .seg button { touch-action: manipulation; }
 
 @media (min-width: 760px) {
   main { padding-left: 24px; padding-right: 24px; }

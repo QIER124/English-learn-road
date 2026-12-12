@@ -1,23 +1,147 @@
-import { parseTable, wordsToCSV } from '../assets/core/io.js';
-import { applyGrade, makeWord } from '../assets/core/srs.js';
+import assert from 'node:assert/strict';
+import { parseTable, wordsToCSV, parsePasteWords, parsePasteSentences } from '../assets/core/io.js';
+import { applyGrade, makeWord, DAY, startOfDay } from '../assets/core/srs.js';
+import { S, DEFAULT_SETTINGS, buildStudyQueue, sortAlpha, reviewBuckets, shuffleArr } from '../assets/core/store.js';
 
+let passed = 0;
+function ok(name, fn) { fn(); passed += 1; console.log('PASS ' + name); }
+
+// ---------- CSV ----------
 const csv = '单词,音标,释义\r\nabandon,"ə\'bændən",放弃\r\nabnormal,,"不正常的, 变态的"';
-const items = parseTable(csv);
-console.log('CSV parse:', JSON.stringify(items));
-if (items.length !== 2) throw new Error('CSV 解析数量不对');
-if (items[0].term !== 'abandon' || items[0].phonetic !== "ə'bændən") throw new Error('CSV 字段错');
-if (items[1].meaning !== '不正常的, 变态的') throw new Error('CSV 引号内逗号没处理好');
+ok('CSV 解析', () => {
+  const items = parseTable(csv);
+  assert.equal(items.length, 2);
+  assert.equal(items[0].term, 'abandon');
+  assert.equal(items[0].phonetic, "ə'bændən");
+  assert.equal(items[1].meaning, '不正常的, 变态的');
+});
 
-const w = makeWord({ term: 'test', meaning: '测试' });
-let x = applyGrade(w, 'good');
-x = applyGrade(x, 'good');
-x = applyGrade(x, 'easy');
-x = applyGrade(x, 'again');
-console.log('SRS:', { interval: x.interval, ease: x.ease, reps: x.reps, lapses: x.lapses, status: x.status });
-if (x.lapses !== 1 || x.reps !== 0) throw new Error('SRS 状态错');
+ok('CSV 导出转义', () => {
+  const line = wordsToCSV([{ term: 'a,b', meaning: '甲', phonetic: 'x', pos: '', example: '', exampleZh: '', unit: '', tags: [], note: '' }]).split('\r\n')[1];
+  assert.ok(line.startsWith('"a,b"'));
+});
 
-const line = wordsToCSV([{ term: 'a,b', meaning: '甲', phonetic: 'x', pos: '', example: '', exampleZh: '', unit: '', tags: [], note: '' }]).split('\r\n')[1];
-console.log('CSV export:', line);
-if (!line.startsWith('"a,b"')) throw new Error('CSV 导出转义错');
+// ---------- SRS ----------
+ok('SRS 四档打分', () => {
+  const w = makeWord({ term: 'test', meaning: '测试' });
+  let x = applyGrade(w, 'good');
+  x = applyGrade(x, 'good');
+  x = applyGrade(x, 'easy');
+  x = applyGrade(x, 'again');
+  assert.equal(x.lapses, 1);
+  assert.equal(x.reps, 0);
+  assert.equal(x.status, 'learning');
+});
 
-console.log('ALL PASS');
+// ---------- 粘贴：单词 ----------
+ok('粘贴单词：2 列', () => {
+  const items = parsePasteWords('abandon | 放弃\n# 注释\n\nabnormal | 不正常的');
+  assert.equal(items.length, 2);
+  assert.equal(items[0].term, 'abandon');
+  assert.equal(items[0].meaning, '放弃');
+});
+
+ok('粘贴单词：3/4/5 列与 Tab', () => {
+  const three = parsePasteWords("abandon | ə'bændən | 放弃");
+  assert.equal(three[0].phonetic, "ə'bændən");
+  assert.equal(three[0].meaning, '放弃');
+  const four = parsePasteWords("abandon | ə'bændən | v. | 放弃");
+  assert.equal(four[0].pos, 'v.');
+  assert.equal(four[0].meaning, '放弃');
+  const five = parsePasteWords("abandon | ə'bændən | v. | 放弃 | Unit 01");
+  assert.equal(five[0].unit, 'Unit 01');
+  const tabbed = parsePasteWords('abandon\t放弃');
+  assert.equal(tabbed[0].meaning, '放弃');
+});
+
+ok('粘贴单词：缺释义的行被跳过', () => {
+  const items = parsePasteWords('abandon | \n|\nlonely | 孤独的');
+  assert.equal(items.length, 1);
+  assert.equal(items[0].term, 'lonely');
+});
+
+// ---------- 粘贴：句子 ----------
+ok('粘贴句子：英文 | 中文 | 标签', () => {
+  const rows = parsePasteSentences('The early bird catches the worm. | 早起的鸟儿有虫吃 | 谚语,励志\nOnly english line\n# 注释');
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].zh, '早起的鸟儿有虫吃');
+  assert.deepEqual(rows[0].tags, ['谚语', '励志']);
+  assert.equal(rows[1].zh, '');
+});
+
+// ---------- 排序 ----------
+ok('排序：A→Z / Z→A，同首字母按 seq', () => {
+  const ws = [
+    makeWord({ term: 'banana', meaning: '香蕉' }, 2),
+    makeWord({ term: 'apple', meaning: '苹果' }, 1),
+    makeWord({ term: 'avocado', meaning: '牛油果' }, 3),
+  ];
+  assert.deepEqual(sortAlpha(ws, 'alpha').map((w) => w.term), ['apple', 'avocado', 'banana']);
+  assert.deepEqual(sortAlpha(ws, 'alphaDesc').map((w) => w.term), ['banana', 'avocado', 'apple']);
+});
+
+ok('乱序：元素不变、顺序会变', () => {
+  const src = Array.from({ length: 20 }, (_, i) => i);
+  const out = shuffleArr(src);
+  assert.equal(out.length, src.length);
+  assert.deepEqual([...out].sort((a, b) => a - b), src);
+});
+
+// ---------- 队列 ----------
+function resetState(words, settings) {
+  S.words = words;
+  S.byId = new Map(words.map((w) => [w.id, w]));
+  S.units = [...new Set(words.map((w) => w.unit).filter(Boolean))].sort();
+  S.settings = { ...DEFAULT_SETTINGS, ...settings };
+}
+
+ok('今日队列：按单词数（无到期时只给新词）', () => {
+  const words = [];
+  for (let i = 0; i < 10; i += 1) words.push(makeWord({ term: 'w' + i, meaning: 'm', unit: 'Unit 01' }, i + 1));
+  resetState(words, { goalMode: 'words', dailyNew: 3 });
+  const q = buildStudyQueue('daily');
+  assert.equal(q.length, 3);
+});
+
+ok('今日队列：按单元数（只取当前单元的新词）', () => {
+  const words = [];
+  for (let i = 0; i < 4; i += 1) words.push(makeWord({ term: 'a' + i, meaning: 'm', unit: 'Unit 01' }, i + 1));
+  for (let i = 0; i < 4; i += 1) words.push(makeWord({ term: 'b' + i, meaning: 'm', unit: 'Unit 02' }, 10 + i));
+  resetState(words, { goalMode: 'units', unitsPerDay: 1, unitCursor: '' });
+  const q1 = buildStudyQueue('daily');
+  assert.equal(q1.length, 4);
+  assert.ok(q1.every((w) => w.unit === 'Unit 01'));
+  S.settings.unitCursor = 'Unit 02';
+  const q2 = buildStudyQueue('daily');
+  assert.equal(q2.length, 4);
+  assert.ok(q2.every((w) => w.unit === 'Unit 02'));
+});
+
+ok('单元模式：内部固定按 seq', () => {
+  const words = [
+    makeWord({ term: 'zebra', meaning: 'm', unit: 'Unit 01' }, 3),
+    makeWord({ term: 'apple', meaning: 'm', unit: 'Unit 01' }, 1),
+    makeWord({ term: 'mango', meaning: 'm', unit: 'Unit 01' }, 2),
+  ];
+  resetState(words, { mode: 'unit', unit: 'Unit 01' });
+  const q = buildStudyQueue('unit');
+  assert.deepEqual(q.map((w) => w.term), ['apple', 'mango', 'zebra']);
+});
+
+// ---------- 复习分桶 ----------
+ok('复习提醒分桶', () => {
+  const now = Date.now();
+  const mk = (due) => {
+    const w = makeWord({ term: 'x' + Math.random(), meaning: 'm' });
+    w.lastAt = now - DAY; w.due = due; w.reps = 1;
+    return w;
+  };
+  resetState([mk(now - 1000), mk(now + 2 * 60000), mk(startOfDay(now) + DAY - 1000), mk(now + DAY)], {});
+  const b = reviewBuckets(now);
+  assert.equal(b.due, 1);
+  assert.equal(b.soon, 1);
+  assert.equal(b.laterToday, 1);
+  assert.equal(b.tomorrow, 1);
+});
+
+console.log(`\nRESULT passed=${passed}`);

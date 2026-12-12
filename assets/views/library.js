@@ -1,11 +1,14 @@
 // ============================================================
 // 词库页 —— 搜索、筛选、增删改、导入导出
+// 导入分四类：单词（粘贴）/ 文件 / 句子（粘贴）/ 文章（表单）
 // ============================================================
 
-import { S, addWord, updateWord, removeWord, importWords } from '../core/store.js';
-import { el, icon, toast, openSheet, confirmSheet, relTime } from '../ui/dom.js';
+import { S, addWord, updateWord, removeWord, importWords, importSentences, addArticle } from '../core/store.js';
+import { el, icon, toast, openSheet, confirmSheet } from '../ui/dom.js';
 import { ui, rerender } from '../core/state.js';
-import { parseFile, wordsToCSV, backupJSON, download, stamp } from '../core/io.js';
+import {
+  parseFile, parsePasteWords, parsePasteSentences, wordsToCSV, backupJSON, download, stamp,
+} from '../core/io.js';
 
 const PAGE = 60;
 
@@ -107,67 +110,18 @@ export function openEditor(word) {
 }
 
 // ------------------------------------------------------------
-// 导入
+// 导入（四类：单词粘贴 / 文件 / 句子 / 文章）
 // ------------------------------------------------------------
-function openImport() {
-  let parsed = null;
-  const info = el('div', { class: 'tiny muted', style: { marginTop: '10px' } });
-  const preview = el('div', { class: 'card flat', style: { marginTop: '10px', display: 'none', padding: '10px 12px' } });
-
-  const fileInput = el('input', { type: 'file', accept: '.csv,.tsv,.txt,.json', style: { display: 'none' } });
-  const drop = el('div', { class: 'drop-zone' },
-    el('div', { text: '把 CSV / JSON 文件拖到这里' }),
-    el('div', { class: 'tiny', style: { marginTop: '4px' }, text: '或轻点选择文件' }),
-  );
-
-  const pick = () => fileInput.click();
-  drop.addEventListener('click', pick);
-  drop.addEventListener('dragover', (e) => { e.preventDefault(); drop.classList.add('drag'); });
-  drop.addEventListener('dragleave', () => drop.classList.remove('drag'));
-  drop.addEventListener('drop', (e) => {
-    e.preventDefault();
-    drop.classList.remove('drag');
-    if (e.dataTransfer.files && e.dataTransfer.files[0]) handleFile(e.dataTransfer.files[0]);
-  });
-  fileInput.addEventListener('change', () => {
-    if (fileInput.files && fileInput.files[0]) handleFile(fileInput.files[0]);
-  });
-
-  async function handleFile(file) {
-    try {
-      info.textContent = `正在读取 ${file.name} …`;
-      const res = await parseFile(file);
-      parsed = res.items;
-      if (!parsed.length) {
-        info.textContent = '没有解析出单词，请检查表头是否包含「单词 / 释义」两列。';
-        preview.style.display = 'none';
-        syncBtn();
-        return;
-      }
-      info.textContent = `已解析 ${parsed.length} 个单词（${res.kind.toUpperCase()}）`;
-      preview.style.display = 'block';
-      preview.replaceChildren(
-        el('div', { class: 'tiny muted', style: { marginBottom: '6px' }, text: '预览前 3 个：' }),
-        ...parsed.slice(0, 3).map((it) => el('div', { class: 'tiny' },
-          el('b', { text: it.term }), ' ', el('span', { class: 'muted', text: it.meaning.slice(0, 40) }),
-        )),
-      );
-      syncBtn();
-    } catch (err) {
-      info.textContent = '读取失败：' + err.message;
-      syncBtn();
-    }
-  }
-
+function modePicker(onChange) {
   const mods = [
     { id: 'merge', title: '合并更新（推荐）', desc: '按单词匹配：已有的补充信息，新词加入词库；学习进度保留。' },
     { id: 'append', title: '只添加新词', desc: '已存在的单词原样跳过，不覆盖任何内容。' },
     { id: 'replace', title: '覆盖整个词库', desc: '先清空所有单词和学习记录，再导入。慎用！' },
   ];
   let mode = 'merge';
-  const radioWrap = el('div', { class: 'radio-list', style: { marginTop: '4px' } });
+  const wrap = el('div', { class: 'radio-list', style: { marginTop: '4px' } });
   for (const m of mods) {
-    const input = el('input', { type: 'radio', name: 'import-mode', value: m.id, checked: m.id === mode });
+    const input = el('input', { type: 'radio', name: 'import-mode-' + Math.random().toString(36).slice(2), value: m.id, checked: m.id === mode });
     const item = el('label', { class: 'radio-item' + (m.id === mode ? ' active' : '') },
       input,
       el('div', {},
@@ -177,53 +131,226 @@ function openImport() {
     );
     input.addEventListener('change', () => {
       mode = m.id;
-      [...radioWrap.children].forEach((c) => c.classList.remove('active'));
+      [...wrap.children].forEach((c) => c.classList.remove('active'));
       item.classList.add('active');
+      onChange && onChange(mode);
     });
-    radioWrap.appendChild(item);
+    wrap.appendChild(item);
+  }
+  return { node: wrap, get mode() { return mode; } };
+}
+
+async function doImport(items, mode) {
+  if (mode === 'replace') {
+    const ok = await confirmSheet({
+      title: '确定覆盖词库？',
+      message: `现有 ${S.words.length} 个单词和全部学习记录都会被删除，无法撤销。建议先导出备份。`,
+      okText: '覆盖', danger: true,
+    });
+    if (!ok) return null;
+  }
+  return importWords(items, mode);
+}
+
+function openImport() {
+  const TABS = [
+    { id: 'words', label: '单词' },
+    { id: 'file', label: '文件' },
+    { id: 'sentences', label: '句子' },
+    { id: 'article', label: '文章' },
+  ];
+  let tab = 'words';
+  const host = el('div');
+  const seg = el('div', { class: 'seg' });
+  const sheet = openSheet({ title: '导入', body: el('div', {}, seg, host) });
+
+  const paint = () => {
+    [...seg.children].forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.tab === tab)));
+    host.replaceChildren();
+    if (tab === 'words') host.appendChild(wordsPane());
+    if (tab === 'file') host.appendChild(filePane());
+    if (tab === 'sentences') host.appendChild(sentencesPane());
+    if (tab === 'article') host.appendChild(articlePane());
+  };
+
+  for (const t of TABS) {
+    seg.appendChild(el('button', {
+      type: 'button', dataset: { tab: t.id }, 'aria-pressed': String(t.id === tab),
+      onclick: () => { tab = t.id; paint(); },
+    }, t.label));
   }
 
-  const okBtn = el('button', { class: 'btn primary', type: 'button', disabled: true }, '开始导入');
-  const syncBtn = () => { okBtn.disabled = !parsed || !parsed.length; };
-  const modal = openSheet({
-    title: '导入单词',
-    body: el('div', {},
-      drop, fileInput, info, preview,
-      el('h2', { class: 'section', style: { marginTop: '16px' }, text: '导入方式' }),
-      radioWrap,
-      el('div', { class: 'tiny muted', style: { marginTop: '12px', lineHeight: '1.7' } },
-        '表头示例：', el('br'),
-        el('code', { text: '单词,音标,词性,释义,例句,例句翻译,单元,标签,备注' }), el('br'),
-        '只有「单词 / 释义」两列也能导入，其余可留空。',
-      ),
-    ),
-    footer: el('div', { class: 'sheet-actions' }, okBtn),
-  });
-
-  const timer = null;
-  okBtn.addEventListener('click', async () => {
-    if (!parsed || !parsed.length) return;
-    if (mode === 'replace') {
-      const ok = await confirmSheet({
-        title: '确定覆盖词库？',
-        message: `现有 ${S.words.length} 个单词和全部学习记录都会被删除，无法撤销。建议先导出备份。`,
-        okText: '覆盖', danger: true,
-      });
-      if (!ok) return;
-    }
-    okBtn.disabled = true;
-    okBtn.textContent = '导入中…';
-    try {
-      const r = await importWords(parsed, mode);
-      modal.close();
+  // —— 单词粘贴 ——
+  function wordsPane() {
+    const box = el('div');
+    const ta = el('textarea', {
+      class: 'input', rows: 7,
+      placeholder: '每行一个词，用 | 或 Tab 分隔：\n单词 | [音标] | [词性] | 释义 | [单元]\n\nabandon | 放弃；抛弃\nabandon | ə\'bændən | v. | 放弃；抛弃 | Unit 01',
+    });
+    const info = el('div', { class: 'tiny muted', style: { marginTop: '8px' } });
+    const preview = el('div', { class: 'card flat', style: { marginTop: '8px', display: 'none', padding: '10px 12px' } });
+    const okBtn = el('button', { class: 'btn primary block', style: { marginTop: '10px' }, disabled: true }, '开始导入');
+    const mp = modePicker();
+    const parse = () => {
+      const items = parsePasteWords(ta.value);
+      okBtn.disabled = !items.length;
+      if (!items.length) { info.textContent = '还没有识别到单词'; preview.style.display = 'none'; return; }
+      info.textContent = `识别到 ${items.length} 个单词`;
+      preview.style.display = 'block';
+      preview.replaceChildren(
+        el('div', { class: 'tiny muted', style: { marginBottom: '6px' }, text: '预览前 3 个：' }),
+        ...items.slice(0, 3).map((it) => el('div', { class: 'tiny' },
+          el('b', { text: it.term }), ' ',
+          el('span', { class: 'muted', text: (it.meaning || '').slice(0, 40) }),
+          it.unit ? el('span', { class: 'chip', text: it.unit }) : null,
+        )),
+      );
+    };
+    ta.addEventListener('input', parse);
+    okBtn.addEventListener('click', async () => {
+      const items = parsePasteWords(ta.value);
+      if (!items.length) return;
+      okBtn.disabled = true;
+      const r = await doImport(items, mp.mode);
+      if (!r) { okBtn.disabled = false; return; }
+      sheet.close();
       toast(`导入完成：新增 ${r.added}，更新 ${r.updated}${r.skipped ? `，跳过 ${r.skipped}` : ''}`, 3200);
       rerender();
-    } catch (err) {
-      toast('导入失败：' + err.message);
-      okBtn.disabled = false;
-      okBtn.textContent = '开始导入';
-    }
-  });
+    });
+    box.append(
+      el('p', { class: 'tiny muted', text: '一行一个词；最少两列（单词 + 释义）；# 开头是注释，空行忽略。' }),
+      ta, info, preview,
+      el('h2', { class: 'section', style: { marginTop: '14px' }, text: '导入方式' }), mp.node, okBtn,
+    );
+    return box;
+  }
+
+  // —— 文件（CSV / JSON） ——
+  function filePane() {
+    const box = el('div');
+    let parsed = null;
+    const info = el('div', { class: 'tiny muted', style: { marginTop: '10px' } });
+    const preview = el('div', { class: 'card flat', style: { marginTop: '10px', display: 'none', padding: '10px 12px' } });
+    const fileInput = el('input', { type: 'file', accept: '.csv,.tsv,.txt,.json', style: { display: 'none' } });
+    const drop = el('div', { class: 'drop-zone' },
+      el('div', { text: '把 CSV / JSON 文件拖到这里' }),
+      el('div', { class: 'tiny', style: { marginTop: '4px' }, text: '或轻点选择文件' }),
+    );
+    const okBtn = el('button', { class: 'btn primary block', style: { marginTop: '10px' }, disabled: true }, '开始导入');
+    const mp = modePicker();
+    const sync = () => { okBtn.disabled = !parsed || !parsed.length; };
+    const handle = async (file) => {
+      try {
+        info.textContent = `正在读取 ${file.name} …`;
+        const res = await parseFile(file);
+        parsed = res.items;
+        if (!parsed.length) { info.textContent = '没有解析出单词，请检查表头是否包含「单词 / 释义」两列。'; preview.style.display = 'none'; sync(); return; }
+        info.textContent = `已解析 ${parsed.length} 个单词（${res.kind.toUpperCase()}）`;
+        preview.style.display = 'block';
+        preview.replaceChildren(
+          el('div', { class: 'tiny muted', style: { marginBottom: '6px' }, text: '预览前 3 个：' }),
+          ...parsed.slice(0, 3).map((it) => el('div', { class: 'tiny' },
+            el('b', { text: it.term }), ' ', el('span', { class: 'muted', text: it.meaning.slice(0, 40) }),
+          )),
+        );
+        sync();
+      } catch (err) { info.textContent = '读取失败：' + err.message; sync(); }
+    };
+    drop.addEventListener('click', () => fileInput.click());
+    drop.addEventListener('dragover', (e) => { e.preventDefault(); drop.classList.add('drag'); });
+    drop.addEventListener('dragleave', () => drop.classList.remove('drag'));
+    drop.addEventListener('drop', (e) => {
+      e.preventDefault();
+      drop.classList.remove('drag');
+      if (e.dataTransfer.files && e.dataTransfer.files[0]) handle(e.dataTransfer.files[0]);
+    });
+    fileInput.addEventListener('change', () => {
+      if (fileInput.files && fileInput.files[0]) handle(fileInput.files[0]);
+    });
+    okBtn.addEventListener('click', async () => {
+      if (!parsed || !parsed.length) return;
+      okBtn.disabled = true;
+      const r = await doImport(parsed, mp.mode);
+      if (!r) { okBtn.disabled = false; return; }
+      sheet.close();
+      toast(`导入完成：新增 ${r.added}，更新 ${r.updated}${r.skipped ? `，跳过 ${r.skipped}` : ''}`, 3200);
+      rerender();
+    });
+    box.append(drop, fileInput, info, preview,
+      el('h2', { class: 'section', style: { marginTop: '14px' }, text: '导入方式' }), mp.node, okBtn);
+    return box;
+  }
+
+  // —— 句子粘贴 ——
+  function sentencesPane() {
+    const box = el('div');
+    const ta = el('textarea', {
+      class: 'input', rows: 7,
+      placeholder: '每行一句，用 | 分隔：\n英文 | 中文 | 标签\n\nThe early bird catches the worm. | 早起的鸟儿有虫吃 | 谚语',
+    });
+    const info = el('div', { class: 'tiny muted', style: { marginTop: '8px' } });
+    const okBtn = el('button', { class: 'btn primary block', style: { marginTop: '10px' }, disabled: true }, '导入到「好句」');
+    const parse = () => {
+      const items = parsePasteSentences(ta.value);
+      okBtn.disabled = !items.length;
+      info.textContent = items.length ? `识别到 ${items.length} 句` : '还没有可导入的句子';
+    };
+    ta.addEventListener('input', parse);
+    okBtn.addEventListener('click', async () => {
+      const items = parsePasteSentences(ta.value);
+      if (!items.length) return;
+      const r = await importSentences(items);
+      sheet.close();
+      toast(`导入完成：新增 ${r.added}${r.skipped ? `，跳过 ${r.skipped}` : ''}`, 2800);
+      rerender();
+    });
+    box.append(
+      el('p', { class: 'tiny muted', text: '每行一句；只有英文也行，中文和标签可留空；重复句子自动跳过。导入后可在「好句」标签页查看。' }),
+      ta, info, okBtn,
+    );
+    return box;
+  }
+
+  // —— 文章表单 ——
+  function articlePane() {
+    const box = el('div');
+    const unitSel = el('select', { class: 'input' });
+    for (const u of S.units) unitSel.appendChild(el('option', { value: u }, u));
+    unitSel.appendChild(el('option', { value: '__custom__' }, '自定义单元…'));
+    const unitInput = el('input', { class: 'input', placeholder: '输入单元名，如 Unit 03 或 我的文章', style: { display: 'none', marginTop: '6px' } });
+    unitSel.addEventListener('change', () => {
+      unitInput.style.display = unitSel.value === '__custom__' ? '' : 'none';
+    });
+    const fTitle = el('input', { class: 'input', placeholder: 'A Morning in the City' });
+    const fEn = el('textarea', { class: 'input', rows: 6, placeholder: '粘贴英文正文…' });
+    const fZh = el('textarea', { class: 'input', rows: 6, placeholder: '粘贴中文翻译…' });
+    const okBtn = el('button', { class: 'btn primary block', style: { marginTop: '10px' } }, '保存这篇文章');
+    const againBtn = el('button', { class: 'btn sm block', style: { marginTop: '8px' }, disabled: true }, '继续导入下一篇');
+
+    const save = async () => {
+      const unit = unitSel.value === '__custom__' ? unitInput.value.trim() : unitSel.value;
+      try {
+        await addArticle({ unit, title: fTitle.value.trim(), text: fEn.value.trim(), textZh: fZh.value.trim() });
+        toast('已保存到本单元', 2400);
+        againBtn.disabled = false;
+        fTitle.value = ''; fEn.value = ''; fZh.value = '';
+        rerender();
+      } catch (err) { toast(err.message || '保存失败'); }
+    };
+    okBtn.addEventListener('click', save);
+    againBtn.addEventListener('click', () => { againBtn.disabled = true; fEn.focus(); });
+    box.append(
+      el('p', { class: 'tiny muted', text: '给某个单元加一篇文章：选单元 → 填标题 → 贴英文正文 → 贴中文翻译。文章会出现在该单元的学习页里。' }),
+      el('div', { class: 'field' }, el('label', { text: '单元' }), unitSel, unitInput),
+      el('div', { class: 'field' }, el('label', { text: '标题' }), fTitle),
+      el('div', { class: 'field' }, el('label', { text: '英文正文 *' }), fEn),
+      el('div', { class: 'field' }, el('label', { text: '中文翻译' }), fZh),
+      okBtn, againBtn,
+    );
+    return box;
+  }
+
+  paint();
 }
 
 // ------------------------------------------------------------
@@ -232,7 +359,7 @@ function openImport() {
 function openExport() {
   const n = S.words.length;
   const body = el('div', {},
-    el('p', { class: 'tiny muted', text: `当前词库 ${n} 词。CSV 适合用 Excel 打开修改；JSON 备份包含学习进度。` }),
+    el('p', { class: 'tiny muted', text: `当前词库 ${n} 词、${S.sentences.length} 句好句。CSV 适合用 Excel 打开修改；JSON 备份包含学习进度。` }),
   );
   const mk = (title, desc, fn) => el('button', {
     class: 'btn block', type: 'button',
@@ -249,7 +376,7 @@ function openExport() {
     toast('已导出 CSV');
     modal.close();
   }));
-  body.appendChild(mk('导出完整备份 JSON', '包含单词、学习进度和全部作答记录', () => {
+  body.appendChild(mk('导出完整备份 JSON', '包含单词、学习进度、好句和导入的文章', () => {
     download(`词途备份-${stamp()}.json`, backupJSON(), 'application/json');
     toast('已导出备份');
     modal.close();
@@ -303,7 +430,6 @@ export function render(root) {
     return '学习中';
   };
 
-  // 搜索
   const search = el('input', {
     class: 'input', type: 'search', placeholder: '搜索单词或释义…', value: ui.libQuery,
     oninput: (e) => { ui.libQuery = e.target.value; page = 1; paint(); },
@@ -312,7 +438,6 @@ export function render(root) {
     el('div', { class: 'search-wrap' }, icon('search', 16), search),
   ));
 
-  // 状态筛选
   const seg = el('div', { class: 'seg' });
   for (const f of STATUS_FILTERS) {
     seg.appendChild(el('button', {
@@ -322,7 +447,6 @@ export function render(root) {
   }
   root.appendChild(seg);
 
-  // 单元筛选 + 操作
   const actions = el('div', { class: 'row between', style: { flexWrap: 'wrap', gap: '8px' } },
     el('div', { class: 'row', style: { gap: '8px' } },
       countLabel,
@@ -350,7 +474,6 @@ export function render(root) {
   moreBtn.addEventListener('click', () => { page += 1; paint(); });
   root.appendChild(moreBtn);
 
-  // 空词库时给个一键载入
   if (!S.words.length) {
     root.appendChild(el('div', { class: 'card', style: { textAlign: 'center' } },
       el('div', { class: 'tiny muted', style: { marginBottom: '10px' }, text: '也可以先载入 App 自带的内置词库（考研核心 4500）' }),
